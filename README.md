@@ -1,2 +1,97 @@
-# svela
-A lightweight terminal emulator with quick file preview
+# Svela — Minimal Linux Terminal in Rust
+
+A GPU-accelerated minimal Linux terminal emulator written in Rust, tailored for tiling Wayland/X11 environments (Niri, Hyprland, Sway, River, i3):
+
+- **Minimal interface**: optional titlebar only, completely hideable via `~/.config/svela/config.toml` (`show_titlebar = false`).
+- **Real PTY shell & VT100/ANSI emulation**: automatically spawns your default shell (`$SHELL`) with 16/256/TrueColor ANSI support, 5,000-line scrollback, fontconfig multi-font fallback, pixel-exact geometric blocks/braille/box-drawing, size queries (`CSI 14t/16t/18t`, `TIOCGWINSZ`), and dynamic resize.
+- **Themes, opacity, and blur from config**: 6 built-in themes (`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `kanagawa`, `paper-light`) with premultiplied alpha transparency.
+- **Full Kitty Graphics Protocol support**: native APC parser (`t=d`, `t=f`, `t=t`, `o=z` zlib, `f=100|32|24`, `a=q|T|t|p|d`, chunking `m=1|0`), capability replies, scrollback-synced placements, and Lanczos3 anti-aliased scaling (works seamlessly with `fastfetch --logo` and `fastfetch --kitty-direct`).
+- **`sv <filename>` side preview panel**: built-in shell helper with Bash, Zsh, and Fish tab completion that opens a resizable partial side overlay (word wrap via `Alt+W`, instant dismiss via `ESC`) for text/code, images, and video frames.
+
+## Linux Build Requirements
+
+```bash
+# Debian / Ubuntu
+sudo apt install pkg-config libxkbcommon-dev libwayland-dev libvulkan-dev fontconfig ffmpeg
+
+# Arch Linux
+sudo pacman -S pkgconf libxkbcommon wayland vulkan-icd-loader fontconfig ffmpeg
+```
+
+## Build & Install
+
+```bash
+cargo build --release
+./scripts/install.sh
+```
+
+`install.sh` installs:
+1. The `svela` binary into `~/.local/bin/svela`
+2. The `sv` helper script into `~/.local/bin/sv`
+3. Tab completion for `sv` across **Bash**, **Zsh** (including Oh-My-Zsh), and **Fish**
+4. The scalable SVG icon (`svela.svg`), desktop entry (`svela.desktop`), and `~/.config/svela/config.toml`
+
+## Usage & Shortcuts
+
+```bash
+# Launch Svela
+svela
+
+# From inside the shell, open the side preview panel (ESC to close)
+sv README.md
+sv src/main.rs
+sv ./screenshot.png
+sv ./demo.mp4
+
+# Test Kitty graphics with fastfetch
+fastfetch --kitty-direct ./image.png
+```
+
+- `ESC`: close the `sv` side preview panel
+- `Alt + ← / →` or drag left border: resize the `sv` panel
+- `Alt + M`: toggle rendered Markdown preview vs. raw source for `.md` files
+- `Alt + W`: toggle word wrap in the `sv` text viewer
+- `Alt + T`: toggle the window titlebar at runtime
+- Mouse wheel / `Shift + PgUp/PgDn` / `Shift + ↑/↓` / `Shift + Home/End`: scroll terminal history (5,000-line scrollback); when hovering over an open `sv` panel, scrolls the previewed file
+
+## Compositor Window Rules (Niri & Hyprland)
+
+Svela natively sets `app_id = "svela"` on Wayland and `WM_CLASS = ("svela", "svela")` on X11.
+
+On **Niri** (`~/.config/niri/config.kdl`):
+
+```kdl
+window-rule {
+    match app-id=r#"^svela$"#
+    opacity 0.90
+    draw-border-with-background false
+}
+```
+
+On **Hyprland** (`hyprland.conf`):
+
+```ini
+windowrulev2 = opacity 0.88 0.88, class:^(svela)$
+layerrule = blur, svela
+```
+
+## Arch Linux Package (`svela-git`)
+
+An AUR-ready `PKGBUILD` is included in `packaging/arch/PKGBUILD`:
+
+```bash
+cd packaging/arch
+makepkg -si
+# Generate .SRCINFO before pushing to AUR:
+makepkg --printsrcinfo > .SRCINFO
+```
+
+## Publish to GitHub
+
+```bash
+git init -b main
+git add .
+git commit -m "Initial commit: Svela minimal Rust Linux terminal"
+git remote add origin https://github.com/nightranger73/svela.git
+git push -u origin main
+```

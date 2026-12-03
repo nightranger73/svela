@@ -1,0 +1,27 @@
+[package]
+name = "svela"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal Linux terminal in Rust with kitty-direct graphics support and sv side preview panel"
+license = "MIT"
+repository = "https://github.com/nightranger73/svela"
+keywords = ["terminal", "linux", "wayland", "kitty", "rust"]
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+directories = "5.0"
+flate2 = "1.0"
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+pollster = "0.3"
+portable-pty = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+wgpu = "22.1"
+winit = { version = "0.30", features = ["wayland", "x11"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
