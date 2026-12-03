@@ -1,7 +1,7 @@
 use crate::clipboard::{ClipboardManager, GridPoint, SelectionTarget, TextSelection};
 use crate::config::{SvelaConfig, ThemePalette};
 use crate::kitty::KittyDirectStore;
-use crate::sv_panel::{PreviewPayload, SidePreviewPanel};
+use crate::sv_panel::{PreviewPayload, SidePreviewPanel, SV_CACHE_ID_BASE};
 use crate::term::TerminalGrid;
 use anyhow::Result;
 use fontdue::{Font, FontSettings, Metrics};
@@ -616,6 +616,10 @@ impl Renderer {
 
         let key = (cache_id, out_w, out_h);
         if !self.scaled_image_cache.contains_key(&key) {
+            if cache_id >= SV_CACHE_ID_BASE {
+                self.scaled_image_cache
+                    .retain(|(id, _, _), _| *id < SV_CACHE_ID_BASE || *id == cache_id);
+            }
             if self.scaled_image_cache.len() > 24 {
                 self.scaled_image_cache.clear();
             }
@@ -834,9 +838,15 @@ impl Renderer {
                     }
                 }
             }
-            PreviewPayload::Image { width, height, rgba, .. } => {
+            PreviewPayload::Image {
+                cache_id,
+                width,
+                height,
+                rgba,
+                ..
+            } => {
                 self.blit_rgba_lanczos(
-                    0xFFFF_0001,
+                    *cache_id,
                     w,
                     h,
                     rgba,
@@ -849,10 +859,12 @@ impl Renderer {
                     false,
                 );
             }
-            PreviewPayload::Video { poster, .. } => {
+            PreviewPayload::Video {
+                cache_id, poster, ..
+            } => {
                 if let Some((pw, ph, rgba)) = poster {
                     self.blit_rgba_lanczos(
-                        0xFFFF_0002,
+                        *cache_id,
                         w,
                         h,
                         rgba,

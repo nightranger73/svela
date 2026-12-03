@@ -17,22 +17,27 @@ pub enum PreviewPayload {
         is_markdown: bool,
     },
     Image {
+        cache_id: u64,
         path: PathBuf,
         width: u32,
         height: u32,
         rgba: Vec<u8>,
     },
     Video {
+        cache_id: u64,
         path: PathBuf,
         poster: Option<(u32, u32, Vec<u8>)>,
     },
 }
+
+pub const SV_CACHE_ID_BASE: u64 = 0x8000_0000_0000_0001;
 
 pub struct SidePreviewPanel {
     width_pct: f32,
     word_wrap: bool,
     render_markdown: bool,
     scroll_line: usize,
+    next_cache_id: u64,
     active: Option<PreviewPayload>,
 }
 
@@ -43,6 +48,7 @@ impl SidePreviewPanel {
             word_wrap,
             render_markdown: true,
             scroll_line: 0,
+            next_cache_id: SV_CACHE_ID_BASE,
             active: None,
         }
     }
@@ -122,7 +128,9 @@ impl SidePreviewPanel {
             "png" | "jpg" | "jpeg" | "webp" | "gif" => {
                 let img = image::open(path)?.to_rgba8();
                 let (width, height) = img.dimensions();
+                let cache_id = self.alloc_cache_id();
                 self.active = Some(PreviewPayload::Image {
+                    cache_id,
                     path: path.to_path_buf(),
                     width,
                     height,
@@ -131,7 +139,9 @@ impl SidePreviewPanel {
             }
             "mp4" | "webm" | "mkv" | "mov" => {
                 let poster = extract_video_frame_ffmpeg(path);
+                let cache_id = self.alloc_cache_id();
                 self.active = Some(PreviewPayload::Video {
+                    cache_id,
                     path: path.to_path_buf(),
                     poster,
                 });
@@ -148,6 +158,12 @@ impl SidePreviewPanel {
             }
         }
         Ok(())
+    }
+
+    fn alloc_cache_id(&mut self) -> u64 {
+        let id = self.next_cache_id;
+        self.next_cache_id = self.next_cache_id.wrapping_add(1).max(SV_CACHE_ID_BASE);
+        id
     }
 }
 
