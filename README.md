@@ -86,12 +86,3 @@ makepkg -si
 makepkg --printsrcinfo > .SRCINFO
 ```
 
-## Publish to GitHub
-
-```bash
-git init -b main
-git add .
-git commit -m "Initial commit: Svela minimal Rust Linux terminal"
-git remote add origin https://github.com/nightranger73/svela.git
-git push -u origin main
-```
