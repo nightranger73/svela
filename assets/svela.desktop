@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Svela
+GenericName=Terminal Emulator
+Comment=Minimal Linux terminal in Rust with kitty-direct graphics and sv side preview
+Exec=/usr/bin/svela
+Icon=svela
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;prompt;command;kitty;wayland;
+StartupNotify=true
+StartupWMClass=svela

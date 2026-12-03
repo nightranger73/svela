@@ -1,0 +1,30 @@
+#!/usr/bin/env sh
+# Svela Side Preview helper (sv)
+# Usage: sv <filename>  |  sv --close  |  sv --help
+
+set -eu
+
+if [ "$#" -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+  printf "Usage: sv <filename>\n"
+  printf "       sv -c | --close   Close the side preview panel\n"
+  [ "$#" -lt 1 ] && exit 1
+  exit 0
+fi
+
+if [ "$1" = "--close" ] || [ "$1" = "-c" ]; then
+  printf '\033]777;sv;close\007'
+  exit 0
+fi
+
+if [ "$1" = "--" ] && [ "$#" -ge 2 ]; then
+  shift
+fi
+
+TARGET="$1"
+if [ ! -e "$TARGET" ]; then
+  printf "sv: '%s': file not found\n" "$TARGET" >&2
+  exit 1
+fi
+
+ABS_PATH="$(realpath "$TARGET" 2>/dev/null || readlink -f "$TARGET")"
+printf '\033]777;sv;open;%s\007' "$ABS_PATH"

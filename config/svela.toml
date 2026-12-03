@@ -1,0 +1,32 @@
+# ~/.config/svela/config.toml
+# Native configuration for the Svela Linux terminal (Rust)
+
+[window]
+show_titlebar = true
+title = "svela — zsh"
+opacity = 0.84
+blur_radius = 16
+padding = 16
+border_radius = 10
+
+[theme]
+# Available themes: tokyo-night, catppuccin-mocha, gruvbox-dark, nord, kanagawa, paper-light
+preset = "tokyo-night"
+
+[font]
+family = "JetBrains Mono"
+size = 13.5
+line_height = 1.55
+
+[sv_panel]
+# Side preview panel opened via 'sv <filename>' (dismissible with ESC)
+default_width_pct = 48
+dim_backdrop = true
+dismiss_on_esc = true
+word_wrap = false
+
+[kitty]
+# Kitty Graphics Protocol support (ESC _G a=T,t=d;... ESC \)
+direct_transmission = true
+max_inline_height_px = 260
+chunk_size = 4096

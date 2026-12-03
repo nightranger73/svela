@@ -1,0 +1,75 @@
+# Maintainer: NightRanger73 <nightranger7@gmail.com>
+
+pkgname=svela-git
+_pkgname=svela
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="Minimal Linux terminal in Rust with kitty-direct graphics and sv side preview panel"
+arch=('x86_64' 'aarch64')
+url="https://github.com/nightranger73/svela"
+license=('MIT')
+depends=(
+  'fontconfig'
+  'gcc-libs'
+  'glibc'
+  'hicolor-icon-theme'
+  'libxkbcommon'
+  'vulkan-icd-loader'
+  'wayland'
+)
+optdepends=(
+  'ffmpeg: extract video frames in the sv preview panel'
+)
+makedepends=(
+  'cargo'
+  'git'
+  'pkgconf'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+options=('!lto')
+source=("$_pkgname::git+https://github.com/nightranger73/svela.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+prepare() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --all-features
+}
+
+check() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --all-features
+}
+
+package() {
+  cd "$_pkgname"
+  install -Dm755 "target/release/$_pkgname" "$pkgdir/usr/bin/$_pkgname"
+  install -Dm755 "scripts/sv" "$pkgdir/usr/bin/sv"
+  install -Dm644 "completions/sv.bash" "$pkgdir/usr/share/bash-completion/completions/sv"
+  install -Dm644 "completions/_sv" "$pkgdir/usr/share/zsh/site-functions/_sv"
+  install -Dm644 "completions/sv.fish" "$pkgdir/usr/share/fish/vendor_completions.d/sv.fish"
+  install -Dm644 "assets/svela.desktop" "$pkgdir/usr/share/applications/$_pkgname.desktop"
+  install -Dm644 "assets/svela.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$_pkgname.svg"
+  install -Dm644 "config/svela.toml" "$pkgdir/usr/share/doc/$_pkgname/config.toml.example"
+  install -Dm644 "README.md" "$pkgdir/usr/share/doc/$_pkgname/README.md"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

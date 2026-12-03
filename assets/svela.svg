@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Svela Terminal">
+  <defs>
+    <linearGradient id="svela-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2030"/>
+      <stop offset="100%" stop-color="#13151F"/>
+    </linearGradient>
+    <linearGradient id="svela-smile" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7DCFFF"/>
+      <stop offset="100%" stop-color="#7AA2F7"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Terminal window -->
+  <rect x="10" y="16" width="108" height="96" rx="16" fill="url(#svela-bg)" stroke="#3B4261" stroke-width="4"/>
+
+  <!-- Minimal titlebar -->
+  <path d="M 12 32 Q 12 18 26 18 L 102 18 Q 116 18 116 32 L 116 38 L 12 38 Z" fill="#24283B"/>
+  <line x1="12" y1="38" x2="116" y2="38" stroke="#3B4261" stroke-width="2"/>
+
+  <!-- Minimal window controls -->
+  <circle cx="27" cy="28" r="3.6" fill="#F7768E"/>
+  <circle cx="40" cy="28" r="3.6" fill="#E0AF68"/>
+  <circle cx="53" cy="28" r="3.6" fill="#9ECE6A"/>
+
+  <!-- Centered smile inside terminal body -->
+  <circle cx="48" cy="66" r="5.5" fill="#7DCFFF"/>
+  <circle cx="80" cy="66" r="5.5" fill="#7AA2F7"/>
+  <path d="M 44 82 Q 64 99 84 82" fill="none" stroke="url(#svela-smile)" stroke-width="6.5" stroke-linecap="round"/>
+</svg>
