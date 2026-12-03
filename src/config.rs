@@ -229,8 +229,27 @@ impl Default for SvelaConfig {
     }
 }
 
+const DEFAULT_CONFIG_TOML: &str = include_str!("../config/svela.toml");
+
 impl SvelaConfig {
     pub fn config_path() -> Option<PathBuf> {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("svela").join("config.toml"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join(".config")
+                        .join("svela")
+                        .join("config.toml"),
+                );
+            }
+        }
         ProjectDirs::from("io", "svela", "svela")
             .map(|dirs| dirs.config_dir().join("config.toml"))
     }
@@ -238,11 +257,31 @@ impl SvelaConfig {
     pub fn load_or_default() -> Result<Self> {
         if let Some(path) = Self::config_path() {
             if path.exists() {
-                let raw = fs::read_to_string(path)?;
+                let raw = fs::read_to_string(&path)?;
                 let parsed: SvelaConfig = toml::from_str(&raw)?;
                 return Ok(parsed);
             }
+            // Auto-create ~/.config/svela/config.toml on first launch (including PKGBUILD installs)
+            if let Some(parent) = path.parent() {
+                if let Err(err) = fs::create_dir_all(parent) {
+                    eprintln!("svela: could not create config dir {}: {err}", parent.display());
+                } else if let Err(err) = fs::write(&path, DEFAULT_CONFIG_TOML) {
+                    eprintln!("svela: could not write default config {}: {err}", path.display());
+                }
+            }
         }
-        Ok(Self::default())
+        Ok(toml::from_str(DEFAULT_CONFIG_TOML).unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_default_config_parses() {
+        let parsed: SvelaConfig =
+            toml::from_str(DEFAULT_CONFIG_TOML).expect("embedded config/svela.toml must parse");
+        assert!(parsed.font.size > 0.0);
     }
 }

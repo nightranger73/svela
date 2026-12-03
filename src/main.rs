@@ -16,7 +16,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 #[derive(Debug)]
@@ -385,21 +385,23 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                             }
                             return;
                         }
-                        if let Key::Character(c) = &key_event.logical_key {
-                            if c.eq_ignore_ascii_case("w") {
-                                self.sv_panel.toggle_word_wrap();
-                                if let Some(win) = &self.window {
-                                    win.request_redraw();
-                                }
-                                return;
+                        let is_w = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("w"))
+                            || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyW);
+                        if is_w {
+                            self.sv_panel.toggle_word_wrap();
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
                             }
-                            if c.eq_ignore_ascii_case("m") {
-                                self.sv_panel.toggle_markdown_mode();
-                                if let Some(win) = &self.window {
-                                    win.request_redraw();
-                                }
-                                return;
+                            return;
+                        }
+                        let is_m = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("m"))
+                            || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyM);
+                        if is_m {
+                            self.sv_panel.toggle_markdown_mode();
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
                             }
+                            return;
                         }
                     } else {
                         match key_event.logical_key {
@@ -438,14 +440,14 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
 
                 // Alt+T toggles the window titlebar at runtime
                 if self.modifiers.alt_key() {
-                    if let Key::Character(c) = &key_event.logical_key {
-                        if c.eq_ignore_ascii_case("t") {
-                            self.config.window.show_titlebar = !self.config.window.show_titlebar;
-                            if let Some(win) = &self.window {
-                                win.set_decorations(self.config.window.show_titlebar);
-                            }
-                            return;
+                    let is_t = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("t"))
+                        || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyT);
+                    if is_t {
+                        self.config.window.show_titlebar = !self.config.window.show_titlebar;
+                        if let Some(win) = &self.window {
+                            win.set_decorations(self.config.window.show_titlebar);
                         }
+                        return;
                     }
                 }
 

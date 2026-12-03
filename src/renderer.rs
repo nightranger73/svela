@@ -690,6 +690,19 @@ impl Renderer {
         }
     }
 
+    fn measure_char_advance(&self, ch: char, px: f32) -> usize {
+        let space_adv = ((px * 0.56).round() as usize).max(4);
+        if ch == ' ' {
+            return space_adv;
+        }
+        if let Some(font) = self.fonts.iter().find(|f| f.lookup_glyph_index(ch) != 0) {
+            let m = font.metrics(ch, px);
+            let adv = m.advance_width.ceil() as usize;
+            return adv.max(space_adv.min(m.width.saturating_add(1)));
+        }
+        space_adv
+    }
+
     fn draw_markdown_body(
         &mut self,
         rect: PanelRect,
@@ -698,7 +711,15 @@ impl Renderer {
         scroll_line: usize,
         word_wrap: bool,
     ) {
-        let rows = build_md_visual_rows(lines, rect.w, self.cell_w.max(1), self.cell_h.max(1), word_wrap);
+        let rows = build_md_visual_rows(
+            lines,
+            rect.w,
+            self.font_px,
+            self.cell_w.max(1),
+            self.cell_h.max(1),
+            word_wrap,
+            |ch, px| self.measure_char_advance(ch, px),
+        );
         if rows.is_empty() {
             return;
         }
@@ -1759,59 +1780,135 @@ fn parse_md_inline(input: &str) -> Vec<MdSpan> {
     out
 }
 
-fn wrap_md_spans(spans: &[MdSpan], max_cols: usize) -> Vec<Vec<MdSpan>> {
-    let limit = max_cols.max(8);
+fn measure_span_text_px<F>(text: &str, px: f32, is_code: bool, measure: &F) -> usize
+where
+    F: Fn(char, f32) -> usize,
+{
+    let effective_px = if is_code { (px * 0.94).max(10.0) } else { px };
+    let mut w = 0usize;
+    for ch in text.chars() {
+        w = w.saturating_add(measure(ch, effective_px));
+    }
+    if is_code && !text.is_empty() {
+        w = w.saturating_add(8);
+    }
+    w
+}
+
+fn wrap_md_spans_px<F>(
+    spans: &[MdSpan],
+    max_px: usize,
+    base_px: f32,
+    word_wrap: bool,
+    measure: &F,
+) -> Vec<Vec<MdSpan>>
+where
+    F: Fn(char, f32) -> usize,
+{
+    if !word_wrap {
+        return vec![spans.to_vec()];
+    }
+
+    let limit = max_px.max(48);
     let mut lines: Vec<Vec<MdSpan>> = Vec::new();
     let mut current: Vec<MdSpan> = Vec::new();
-    let mut col = 0usize;
+    let mut line_px = 0usize;
 
     for span in spans {
-        let mut token = String::new();
-        let mut push_token = |tok: &str, lines: &mut Vec<Vec<MdSpan>>, current: &mut Vec<MdSpan>, col: &mut usize| {
-            let tok_len = tok.chars().count();
-            if tok_len == 0 {
-                return;
+        if span.code {
+            // Keep inline code pills intact when possible; split only if wider than the line
+            let pill_px = measure_span_text_px(&span.text, base_px, true, measure);
+            if line_px > 0 && line_px + pill_px > limit {
+                lines.push(std::mem::take(&mut current));
+                line_px = 0;
             }
-            if *col > 0 && *col + tok_len > limit && tok != " " {
-                lines.push(std::mem::take(current));
-                *col = 0;
-            }
-            if *col == 0 && tok == " " {
-                return;
-            }
-            if tok_len > limit {
-                let chars: Vec<char> = tok.chars().collect();
-                for chunk in chars.chunks(limit) {
-                    if *col > 0 && *col + chunk.len() > limit {
-                        lines.push(std::mem::take(current));
-                        *col = 0;
+            if pill_px <= limit {
+                line_px = line_px.saturating_add(pill_px);
+                current.push(span.clone());
+            } else {
+                let eff_px = (base_px * 0.94).max(10.0);
+                let mut buf = String::new();
+                let mut buf_px = 8usize;
+                for ch in span.text.chars() {
+                    let cw = measure(ch, eff_px);
+                    if !buf.is_empty() && line_px + buf_px + cw > limit {
+                        let mut piece = span.clone();
+                        piece.text = std::mem::take(&mut buf);
+                        current.push(piece);
+                        lines.push(std::mem::take(&mut current));
+                        line_px = 0;
+                        buf_px = 8;
                     }
+                    buf.push(ch);
+                    buf_px = buf_px.saturating_add(cw);
+                }
+                if !buf.is_empty() {
                     let mut piece = span.clone();
-                    piece.text = chunk.iter().collect();
-                    *col += chunk.len();
+                    piece.text = buf;
+                    line_px = line_px.saturating_add(buf_px);
                     current.push(piece);
                 }
-            } else {
-                let mut piece = span.clone();
-                piece.text = tok.to_string();
-                *col += tok_len;
-                current.push(piece);
             }
-        };
+            continue;
+        }
+
+        let mut token = String::new();
+        let mut push_token =
+            |tok: &str, lines: &mut Vec<Vec<MdSpan>>, current: &mut Vec<MdSpan>, line_px: &mut usize| {
+                if tok.is_empty() {
+                    return;
+                }
+                let tok_px = measure_span_text_px(tok, base_px, false, measure);
+                if *line_px > 0 && *line_px + tok_px > limit && tok != " " {
+                    lines.push(std::mem::take(current));
+                    *line_px = 0;
+                }
+                if *line_px == 0 && tok == " " {
+                    return;
+                }
+                if tok_px > limit {
+                    let mut chunk = String::new();
+                    let mut chunk_px = 0usize;
+                    for ch in tok.chars() {
+                        let cw = measure(ch, base_px);
+                        if !chunk.is_empty() && *line_px + chunk_px + cw > limit {
+                            let mut piece = span.clone();
+                            piece.text = std::mem::take(&mut chunk);
+                            current.push(piece);
+                            lines.push(std::mem::take(current));
+                            *line_px = 0;
+                            chunk_px = 0;
+                        }
+                        chunk.push(ch);
+                        chunk_px = chunk_px.saturating_add(cw);
+                    }
+                    if !chunk.is_empty() {
+                        let mut piece = span.clone();
+                        piece.text = chunk;
+                        *line_px = line_px.saturating_add(chunk_px);
+                        current.push(piece);
+                    }
+                } else {
+                    let mut piece = span.clone();
+                    piece.text = tok.to_string();
+                    *line_px = line_px.saturating_add(tok_px);
+                    current.push(piece);
+                }
+            };
 
         for ch in span.text.chars() {
             if ch == ' ' {
                 if !token.is_empty() {
-                    push_token(&token, &mut lines, &mut current, &mut col);
+                    push_token(&token, &mut lines, &mut current, &mut line_px);
                     token.clear();
                 }
-                push_token(" ", &mut lines, &mut current, &mut col);
+                push_token(" ", &mut lines, &mut current, &mut line_px);
             } else {
                 token.push(ch);
             }
         }
         if !token.is_empty() {
-            push_token(&token, &mut lines, &mut current, &mut col);
+            push_token(&token, &mut lines, &mut current, &mut line_px);
         }
     }
 
@@ -1845,16 +1942,24 @@ fn parse_ordered_list_item(trimmed: &str) -> Option<(String, &str)> {
     Some((format!("{prefix_num}."), trimmed[dot_pos + 2..].trim()))
 }
 
-fn build_md_visual_rows(
+#[allow(clippy::too_many_arguments)]
+fn build_md_visual_rows<F>(
     lines: &[String],
     body_w: usize,
+    base_font_px: f32,
     base_cell_w: usize,
     base_cell_h: usize,
     word_wrap: bool,
-) -> Vec<MdVisualRow> {
+    measure: F,
+) -> Vec<MdVisualRow>
+where
+    F: Fn(char, f32) -> usize,
+{
     let mut rows: Vec<MdVisualRow> = Vec::new();
     let mut in_code_fence = false;
-    let body_cols = (body_w / base_cell_w.max(1)).max(12);
+    let safe_w = body_w.saturating_sub(6).max(48);
+    let code_max_chars = (body_w.saturating_sub(16) / base_cell_w.max(1)).max(8);
+    let list_indent = (base_cell_w * 3).max(20);
 
     for raw in lines {
         let trimmed = raw.trim();
@@ -1868,10 +1973,9 @@ fn build_md_visual_rows(
         }
 
         if in_code_fence {
-            if word_wrap && raw.chars().count() > body_cols.saturating_sub(2) {
+            if word_wrap && raw.chars().count() > code_max_chars {
                 let chars: Vec<char> = raw.chars().collect();
-                let chunk_len = body_cols.saturating_sub(2).max(8);
-                for chunk in chars.chunks(chunk_len) {
+                for chunk in chars.chunks(code_max_chars) {
                     rows.push(MdVisualRow::CodeLine {
                         text: chunk.iter().collect(),
                     });
@@ -1911,10 +2015,9 @@ fn build_md_visual_rows(
                 3 => 1.14_f32,
                 _ => 1.00_f32,
             };
-            let est_char_w = ((base_cell_w as f32) * scale).ceil() as usize;
-            let max_cols = (body_w / est_char_w.max(1)).max(8);
+            let heading_px = (base_font_px * scale).clamp(11.0, 48.0);
             let spans = parse_md_inline(trimmed[hashes + 1..].trim());
-            let wrapped = wrap_md_spans(&spans, max_cols);
+            let wrapped = wrap_md_spans_px(&spans, safe_w, heading_px, word_wrap, &measure);
             let total = wrapped.len();
             for (idx, line_spans) in wrapped.into_iter().enumerate() {
                 rows.push(MdVisualRow::Heading {
@@ -1929,8 +2032,8 @@ fn build_md_visual_rows(
         // Blockquotes (> ...)
         if let Some(rest) = trimmed.strip_prefix('>') {
             let spans = parse_md_inline(rest.trim());
-            let max_cols = body_cols.saturating_sub(4).max(8);
-            for line_spans in wrap_md_spans(&spans, max_cols) {
+            let max_px = safe_w.saturating_sub(18).max(48);
+            for line_spans in wrap_md_spans_px(&spans, max_px, base_font_px, word_wrap, &measure) {
                 rows.push(MdVisualRow::Quote { spans: line_spans });
             }
             continue;
@@ -1943,8 +2046,12 @@ fn build_md_visual_rows(
             .or_else(|| trimmed.strip_prefix("+ "))
         {
             let spans = parse_md_inline(rest.trim());
-            let max_cols = body_cols.saturating_sub(4).max(8);
-            for (idx, line_spans) in wrap_md_spans(&spans, max_cols).into_iter().enumerate() {
+            let max_px = safe_w.saturating_sub(list_indent).max(48);
+            for (idx, line_spans) in
+                wrap_md_spans_px(&spans, max_px, base_font_px, word_wrap, &measure)
+                    .into_iter()
+                    .enumerate()
+            {
                 rows.push(MdVisualRow::ListItem {
                     prefix: "•".to_string(),
                     spans: line_spans,
@@ -1957,8 +2064,12 @@ fn build_md_visual_rows(
         // Ordered list items (1. ...)
         if let Some((prefix, rest)) = parse_ordered_list_item(trimmed) {
             let spans = parse_md_inline(rest);
-            let max_cols = body_cols.saturating_sub(5).max(8);
-            for (idx, line_spans) in wrap_md_spans(&spans, max_cols).into_iter().enumerate() {
+            let max_px = safe_w.saturating_sub(list_indent).max(48);
+            for (idx, line_spans) in
+                wrap_md_spans_px(&spans, max_px, base_font_px, word_wrap, &measure)
+                    .into_iter()
+                    .enumerate()
+            {
                 rows.push(MdVisualRow::ListItem {
                     prefix: prefix.clone(),
                     spans: line_spans,
@@ -1981,7 +2092,7 @@ fn build_md_visual_rows(
 
         // Normal paragraph line
         let spans = parse_md_inline(trimmed);
-        for line_spans in wrap_md_spans(&spans, body_cols) {
+        for line_spans in wrap_md_spans_px(&spans, safe_w, base_font_px, word_wrap, &measure) {
             rows.push(MdVisualRow::Paragraph { spans: line_spans });
         }
     }
@@ -1993,6 +2104,10 @@ fn build_md_visual_rows(
 mod markdown_tests {
     use super::*;
 
+    fn test_measure(_ch: char, px: f32) -> usize {
+        (px * 0.62).ceil() as usize
+    }
+
     #[test]
     fn parses_inline_markdown_spans() {
         let spans = parse_md_inline("Hello **Svela** with `sv README.md` and [docs](https://example.com)");
@@ -2002,17 +2117,29 @@ mod markdown_tests {
     }
 
     #[test]
-    fn builds_scaled_headings_and_code_blocks() {
+    fn builds_scaled_headings_and_honors_word_wrap_toggle() {
         let lines = vec![
             "# Title".to_string(),
-            "## Section".to_string(),
+            "This is a long Markdown paragraph that should wrap cleanly when word wrap is enabled and stay on one line when disabled.".to_string(),
             "```bash".to_string(),
             "sv README.md".to_string(),
             "```".to_string(),
         ];
-        let rows = build_md_visual_rows(&lines, 480, 9, 18, true);
-        assert!(rows.iter().any(|r| matches!(r, MdVisualRow::Heading { level: 1, .. })));
-        assert!(rows.iter().any(|r| matches!(r, MdVisualRow::Heading { level: 2, .. })));
-        assert!(rows.iter().any(|r| matches!(r, MdVisualRow::CodeLine { text } if text == "sv README.md")));
+        let wrapped = build_md_visual_rows(&lines, 240, 14.0, 9, 18, true, test_measure);
+        let unwrapped = build_md_visual_rows(&lines, 240, 14.0, 9, 18, false, test_measure);
+
+        let wrapped_para_rows = wrapped
+            .iter()
+            .filter(|r| matches!(r, MdVisualRow::Paragraph { .. }))
+            .count();
+        let unwrapped_para_rows = unwrapped
+            .iter()
+            .filter(|r| matches!(r, MdVisualRow::Paragraph { .. }))
+            .count();
+
+        assert!(wrapped_para_rows > 1);
+        assert_eq!(unwrapped_para_rows, 1);
+        assert!(wrapped.iter().any(|r| matches!(r, MdVisualRow::Heading { level: 1, .. })));
+        assert!(wrapped.iter().any(|r| matches!(r, MdVisualRow::CodeLine { text } if text == "sv README.md")));
     }
 }
