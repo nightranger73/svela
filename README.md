@@ -2,6 +2,9 @@
 
 A GPU-accelerated minimal Linux terminal emulator written in Rust, tailored for tiling Wayland/X11 environments (Niri, Hyprland, Sway, River, i3):
 
+<img width="960" height="600" alt="screenshot_20261203_171628" src="https://github.com/user-attachments/assets/09dff854-b2bb-4206-8f6f-3a1a0ca137a8" />
+<img width="960" height="600" alt="screenshot_20261203_171633" src="https://github.com/user-attachments/assets/2cfb31eb-3901-40b5-9210-f03125c8b71c" />
+
 - **Minimal interface**: optional titlebar only, completely hideable via `~/.config/svela/config.toml` (`show_titlebar = false`).
 - **Real PTY shell & VT100/ANSI emulation**: automatically spawns your default shell (`$SHELL`) with 16/256/TrueColor ANSI support, 5,000-line scrollback, fontconfig multi-font fallback, pixel-exact geometric blocks/braille/box-drawing, size queries (`CSI 14t/16t/18t`, `TIOCGWINSZ`), and dynamic resize.
 - **Themes, opacity, and blur from config**: 6 built-in themes (`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `kanagawa`, `paper-light`) with premultiplied alpha transparency.
