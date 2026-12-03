@@ -1,3 +1,4 @@
+use crate::clipboard::{ClipboardManager, GridPoint, SelectionTarget, TextSelection};
 use crate::config::{SvelaConfig, ThemePalette};
 use crate::kitty::KittyDirectStore;
 use crate::sv_panel::{PreviewPayload, SidePreviewPanel};
@@ -67,6 +68,8 @@ pub struct Renderer {
     cell_h: usize,
     baseline: usize,
     font_px: f32,
+    sv_rendered_lines: Vec<SvRenderedLine>,
+    clipboard_row_rects: Vec<(usize, usize, usize, usize, usize)>,
 }
 
 impl Renderer {
@@ -224,6 +227,8 @@ impl Renderer {
             cell_h,
             baseline,
             font_px,
+            sv_rendered_lines: Vec::new(),
+            clipboard_row_rects: Vec::new(),
         })
     }
 
@@ -262,12 +267,115 @@ impl Renderer {
             .resize((size.width * size.height * 4) as usize, 0);
     }
 
+    pub fn hit_test_terminal(
+        &self,
+        mx: f64,
+        my: f64,
+        cfg: &SvelaConfig,
+        term: &TerminalGrid,
+    ) -> Option<GridPoint> {
+        let pad = cfg.window.padding as f64;
+        if mx < 0.0 || my < 0.0 || term.cols == 0 || term.rows == 0 {
+            return None;
+        }
+        let col = (((mx - pad).max(0.0)) / (self.cell_w.max(1) as f64)).floor() as usize;
+        let vis_row = (((my - pad).max(0.0)) / (self.cell_h.max(1) as f64)).floor() as usize;
+        let col = col.min(term.cols.saturating_sub(1));
+        let vis_row = vis_row.min(term.rows.saturating_sub(1));
+        Some(GridPoint {
+            row: term.visible_to_abs_row(vis_row),
+            col,
+        })
+    }
+
+    pub fn hit_test_sv_panel(&self, mx: f64, my: f64) -> Option<GridPoint> {
+        if self.sv_rendered_lines.is_empty() || mx < 0.0 || my < 0.0 {
+            return None;
+        }
+        let ux = mx.round() as usize;
+        let uy = my.round() as usize;
+        let row_idx = self
+            .sv_rendered_lines
+            .iter()
+            .position(|l| uy >= l.y_start && uy <= l.y_end)
+            .or_else(|| {
+                if uy < self.sv_rendered_lines[0].y_start {
+                    Some(0)
+                } else {
+                    Some(self.sv_rendered_lines.len().saturating_sub(1))
+                }
+            })?;
+        let line = &self.sv_rendered_lines[row_idx];
+        if line.char_bounds.is_empty() {
+            return Some(GridPoint { row: row_idx, col: 0 });
+        }
+        let mut col = line.char_bounds.len().saturating_sub(1);
+        for (i, &(x0, x1)) in line.char_bounds.iter().enumerate() {
+            if ux <= x1 || ux < x0 {
+                col = i;
+                break;
+            }
+        }
+        Some(GridPoint { row: row_idx, col })
+    }
+
+    pub fn extract_sv_selection(&self, start: GridPoint, end: GridPoint) -> String {
+        if self.sv_rendered_lines.is_empty() {
+            return String::new();
+        }
+        let last_row = end.row.min(self.sv_rendered_lines.len().saturating_sub(1));
+        if start.row > last_row {
+            return String::new();
+        }
+        let mut out_lines: Vec<String> = Vec::new();
+        for r in start.row..=last_row {
+            let chars: Vec<char> = self.sv_rendered_lines[r].text.chars().collect();
+            if chars.is_empty() {
+                out_lines.push(String::new());
+                continue;
+            }
+            let c_start = if r == start.row {
+                start.col.min(chars.len().saturating_sub(1))
+            } else {
+                0
+            };
+            let c_end = if r == last_row {
+                end.col.min(chars.len().saturating_sub(1))
+            } else {
+                chars.len().saturating_sub(1)
+            };
+            if c_start <= c_end {
+                out_lines.push(chars[c_start..=c_end].iter().collect::<String>());
+            } else {
+                out_lines.push(String::new());
+            }
+        }
+        out_lines.join("\n")
+    }
+
+    pub fn hit_test_clipboard_entry(&self, mx: f64, my: f64) -> Option<usize> {
+        if mx < 0.0 || my < 0.0 {
+            return None;
+        }
+        let ux = mx.round() as usize;
+        let uy = my.round() as usize;
+        for &(x, y, w, h, idx) in &self.clipboard_row_rects {
+            if ux >= x && ux < x + w && uy >= y && uy < y + h {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         cfg: &SvelaConfig,
         term: &TerminalGrid,
         kitty: &KittyDirectStore,
         panel: &SidePreviewPanel,
+        selection: Option<TextSelection>,
+        clipboard: &ClipboardManager,
     ) {
         let w = self.surface_config.width as usize;
         let h = self.surface_config.height as usize;
@@ -318,6 +426,7 @@ impl Renderer {
             if py >= h {
                 break;
             }
+            let abs_row = term.visible_to_abs_row(r);
             for c in 0..term.cols {
                 let px = pad + c * self.cell_w;
                 if px >= w {
@@ -329,6 +438,21 @@ impl Renderer {
                 }
                 if let Some(bg) = cell.bg {
                     fill_rect(&mut self.fb_pixels, w, h, px, py, self.cell_w, self.cell_h, bg, 255);
+                }
+                if let Some(sel) = selection {
+                    if sel.contains(SelectionTarget::Terminal, abs_row, c) {
+                        fill_rect(
+                            &mut self.fb_pixels,
+                            w,
+                            h,
+                            px,
+                            py,
+                            self.cell_w,
+                            self.cell_h,
+                            palette.accent,
+                            105,
+                        );
+                    }
                 }
                 if cell.ch != ' ' && cell.ch != '\0' {
                     self.draw_char(w, h, px, py, cell.ch, cell.fg);
@@ -396,8 +520,15 @@ impl Renderer {
         }
 
         // 4. Render sv side overlay panel (when open)
+        self.sv_rendered_lines.clear();
         if let Some(payload) = panel.active() {
-            self.draw_sv_overlay(w, h, cfg, &palette, panel, payload);
+            self.draw_sv_overlay(w, h, cfg, &palette, panel, payload, selection);
+        }
+
+        // 4b. Render interactive Clipboard History overlay (Ctrl+Super+V)
+        self.clipboard_row_rects.clear();
+        if clipboard.is_open() {
+            self.draw_clipboard_overlay(w, h, &palette, clipboard);
         }
 
         // 5. Upload framebuffer to GPU texture and draw fullscreen triangle
@@ -533,6 +664,7 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_sv_overlay(
         &mut self,
         w: usize,
@@ -541,6 +673,7 @@ impl Renderer {
         palette: &ThemePalette,
         panel: &SidePreviewPanel,
         payload: &PreviewPayload,
+        selection: Option<TextSelection>,
     ) {
         let panel_w = ((w as f32) * (panel.width_pct() / 100.0)).round() as usize;
         let panel_x = w.saturating_sub(panel_w);
@@ -604,45 +737,101 @@ impl Renderer {
                         h: body_h,
                     };
                     self.draw_markdown_body(rect, palette, lines, panel.scroll_line(), panel.word_wrap());
-                    return;
-                }
+                } else {
+                    let gutter_chars = 5;
+                    let max_text_chars = (body_w / self.cell_w.max(1)).saturating_sub(gutter_chars + 1).max(8);
+                    let mut visual_rows: Vec<(Option<usize>, String)> = Vec::new();
 
-                let gutter_chars = 5;
-                let max_text_chars = (body_w / self.cell_w.max(1)).saturating_sub(gutter_chars + 1).max(8);
-                let mut visual_rows: Vec<(Option<usize>, String)> = Vec::new();
-
-                for (idx, line) in lines.iter().enumerate() {
-                    if panel.word_wrap() && line.chars().count() > max_text_chars {
-                        let chars: Vec<char> = line.chars().collect();
-                        for (chunk_i, chunk) in chars.chunks(max_text_chars).enumerate() {
-                            visual_rows.push((
-                                if chunk_i == 0 { Some(idx + 1) } else { None },
-                                chunk.iter().collect(),
-                            ));
+                    for (idx, line) in lines.iter().enumerate() {
+                        if panel.word_wrap() && line.chars().count() > max_text_chars {
+                            let chars: Vec<char> = line.chars().collect();
+                            for (chunk_i, chunk) in chars.chunks(max_text_chars).enumerate() {
+                                visual_rows.push((
+                                    if chunk_i == 0 { Some(idx + 1) } else { None },
+                                    chunk.iter().collect(),
+                                ));
+                            }
+                        } else {
+                            visual_rows.push((Some(idx + 1), line.clone()));
                         }
-                    } else {
-                        visual_rows.push((Some(idx + 1), line.clone()));
+                    }
+
+                    let max_visible = (body_h / self.cell_h.max(1)).max(1);
+                    let start = panel.scroll_line().min(visual_rows.len().saturating_sub(1));
+                    let text_max_w = body_w.saturating_sub((gutter_chars + 1) * self.cell_w);
+                    for (row_i, (lineno, text)) in visual_rows.iter().skip(start).take(max_visible).enumerate() {
+                        let y = body_y + row_i * self.cell_h;
+                        if let Some(n) = lineno {
+                            let num = format!("{:>4}", n);
+                            self.draw_text_line(w, h, body_x, y, &num, palette.muted, gutter_chars * self.cell_w);
+                        }
+                        let text_x = body_x + (gutter_chars + 1) * self.cell_w;
+                        let mut rendered = SvRenderedLine {
+                            y_start: y,
+                            y_end: y + self.cell_h,
+                            text: String::new(),
+                            char_bounds: Vec::new(),
+                        };
+                        let mut x = text_x;
+                        let limit = text_x.saturating_add(text_max_w);
+                        for ch in text.chars() {
+                            if x + self.cell_w > limit {
+                                break;
+                            }
+                            if ch != ' ' {
+                                self.draw_char(w, h, x, y, ch, palette.fg);
+                            }
+                            rendered.text.push(ch);
+                            rendered.char_bounds.push((x, x + self.cell_w));
+                            x += self.cell_w;
+                        }
+                        self.sv_rendered_lines.push(rendered);
                     }
                 }
 
-                let max_visible = (body_h / self.cell_h.max(1)).max(1);
-                let start = panel.scroll_line().min(visual_rows.len().saturating_sub(1));
-                for (row_i, (lineno, text)) in visual_rows.iter().skip(start).take(max_visible).enumerate() {
-                    let y = body_y + row_i * self.cell_h;
-                    if let Some(n) = lineno {
-                        let num = format!("{:>4}", n);
-                        self.draw_text_line(w, h, body_x, y, &num, palette.muted, gutter_chars * self.cell_w);
+                // Draw selection highlight overlay over selected character bounds in sv panel
+                if let Some(sel) = selection {
+                    if sel.target == SelectionTarget::SvPanel && !self.sv_rendered_lines.is_empty() {
+                        let (start, end) = sel.ordered();
+                        let last_row = end.row.min(self.sv_rendered_lines.len().saturating_sub(1));
+                        if start.row <= last_row {
+                            for r in start.row..=last_row {
+                                let line = &self.sv_rendered_lines[r];
+                                if line.char_bounds.is_empty() {
+                                    continue;
+                                }
+                                let c0 = if r == start.row {
+                                    start.col.min(line.char_bounds.len().saturating_sub(1))
+                                } else {
+                                    0
+                                };
+                                let c1 = if r == last_row {
+                                    end.col.min(line.char_bounds.len().saturating_sub(1))
+                                } else {
+                                    line.char_bounds.len().saturating_sub(1)
+                                };
+                                if c0 <= c1 {
+                                    let x0 = line.char_bounds[c0].0;
+                                    let x1 = line.char_bounds[c1].1;
+                                    let sel_w = x1.saturating_sub(x0);
+                                    let sel_h = line.y_end.saturating_sub(line.y_start);
+                                    if sel_w > 0 && sel_h > 0 {
+                                        fill_rect(
+                                            &mut self.fb_pixels,
+                                            w,
+                                            h,
+                                            x0,
+                                            line.y_start,
+                                            sel_w,
+                                            sel_h,
+                                            palette.accent,
+                                            90,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let text_x = body_x + (gutter_chars + 1) * self.cell_w;
-                    self.draw_text_line(
-                        w,
-                        h,
-                        text_x,
-                        y,
-                        text,
-                        palette.fg,
-                        body_w.saturating_sub((gutter_chars + 1) * self.cell_w),
-                    );
                 }
             }
             PreviewPayload::Image { width, height, rgba, .. } => {
@@ -688,6 +877,134 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    fn draw_clipboard_overlay(
+        &mut self,
+        w: usize,
+        h: usize,
+        palette: &ThemePalette,
+        clipboard: &ClipboardManager,
+    ) {
+        // Dim full terminal backdrop
+        fill_rect(&mut self.fb_pixels, w, h, 0, 0, w, h, [4, 7, 13], 150);
+
+        let modal_w = (w.saturating_sub(64)).clamp(320, 660).min(w);
+        let modal_h = (h.saturating_sub(64)).clamp(220, 440).min(h);
+        let modal_x = (w.saturating_sub(modal_w)) / 2;
+        let modal_y = (h.saturating_sub(modal_h)) / 2;
+
+        // Card surface + border
+        fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, modal_w, modal_h, palette.panel_bg, 250);
+        fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, modal_w, 2, palette.accent, 235);
+        fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y + modal_h.saturating_sub(1), modal_w, 1, palette.border, 255);
+        fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, 1, modal_h, palette.border, 255);
+        fill_rect(&mut self.fb_pixels, w, h, modal_x + modal_w.saturating_sub(1), modal_y, 1, modal_h, palette.border, 255);
+
+        let header_h = (self.cell_h + 16).max(34);
+        let footer_h = (self.cell_h + 14).max(30);
+        let title = format!(
+            "Clipboard History ({})  —  Ctrl+Super+V",
+            clipboard.entries().len()
+        );
+        self.draw_text_line(
+            w,
+            h,
+            modal_x + 14,
+            modal_y + 9,
+            &title,
+            palette.accent,
+            modal_w.saturating_sub(28),
+        );
+        fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y + header_h, modal_w, 1, palette.border, 255);
+
+        let list_x = modal_x + 10;
+        let list_y = modal_y + header_h + 8;
+        let list_w = modal_w.saturating_sub(20);
+        let list_h = modal_h.saturating_sub(header_h + footer_h + 16);
+        let row_h = (self.cell_h + 10).max(26);
+        let entries = clipboard.entries();
+
+        if entries.is_empty() {
+            self.draw_text_line(
+                w,
+                h,
+                list_x + 8,
+                list_y + 8,
+                "History is empty. Select text and press Ctrl+Shift+C.",
+                palette.muted,
+                list_w.saturating_sub(16),
+            );
+        } else {
+            let max_visible = (list_h / row_h).max(1);
+            let selected = clipboard.selected().min(entries.len().saturating_sub(1));
+            let start = if selected >= max_visible {
+                selected + 1 - max_visible
+            } else {
+                0
+            };
+
+            for (vis_i, entry) in entries.iter().skip(start).take(max_visible).enumerate() {
+                let idx = start + vis_i;
+                let ry = list_y + vis_i * row_h;
+                let is_sel = idx == selected;
+                if is_sel {
+                    fill_rect(&mut self.fb_pixels, w, h, list_x, ry, list_w, row_h.saturating_sub(2), palette.accent, 65);
+                    fill_rect(&mut self.fb_pixels, w, h, list_x, ry, 3, row_h.saturating_sub(2), palette.accent, 235);
+                } else {
+                    fill_rect(&mut self.fb_pixels, w, h, list_x, ry, list_w, row_h.saturating_sub(2), palette.bg, 90);
+                }
+                self.clipboard_row_rects
+                    .push((list_x, ry, list_w, row_h.saturating_sub(2), idx));
+
+                let badge = if idx < 9 {
+                    format!("{}.", idx + 1)
+                } else {
+                    "· ".to_string()
+                };
+                self.draw_text_line(
+                    w,
+                    h,
+                    list_x + 10,
+                    ry + 4,
+                    &badge,
+                    palette.accent,
+                    self.cell_w * 3,
+                );
+                let single_line: String = entry
+                    .chars()
+                    .take(160)
+                    .map(|c| match c {
+                        '\n' => '↵',
+                        '\r' => ' ',
+                        '\t' => ' ',
+                        other => other,
+                    })
+                    .collect();
+                let preview_x = list_x + 10 + self.cell_w * 3;
+                self.draw_text_line(
+                    w,
+                    h,
+                    preview_x,
+                    ry + 4,
+                    &single_line,
+                    if is_sel { palette.ansi[15] } else { palette.fg },
+                    list_w.saturating_sub(18 + self.cell_w * 3),
+                );
+            }
+        }
+
+        let footer_y = modal_y + modal_h.saturating_sub(footer_h);
+        fill_rect(&mut self.fb_pixels, w, h, modal_x, footer_y, modal_w, 1, palette.border, 255);
+        self.draw_text_line(
+            w,
+            h,
+            modal_x + 14,
+            footer_y + 7,
+            "↑/↓ select  ·  Enter or 1-9 paste  ·  Del remove  ·  ESC close",
+            palette.muted,
+            modal_w.saturating_sub(28),
+        );
     }
 
     fn measure_char_advance(&self, ch: char, px: f32) -> usize {
@@ -833,15 +1150,27 @@ impl Renderer {
                 MdVisualRow::CodeLine { text } => {
                     fill_rect(&mut self.fb_pixels, rect.fb_w, rect.fb_h, rect.x, y, rect.w, row_h, palette.bg, 210);
                     fill_rect(&mut self.fb_pixels, rect.fb_w, rect.fb_h, rect.x, y, 2, row_h, palette.accent, 150);
-                    self.draw_text_line(
-                        rect.fb_w,
-                        rect.fb_h,
-                        rect.x + 10,
-                        y + 1,
-                        text,
-                        palette.ansi[2],
-                        rect.w.saturating_sub(14),
-                    );
+                    let start_x = rect.x + 10;
+                    let limit = start_x.saturating_add(rect.w.saturating_sub(14));
+                    let mut x = start_x;
+                    let mut rendered = SvRenderedLine {
+                        y_start: y,
+                        y_end: y + row_h,
+                        text: String::new(),
+                        char_bounds: Vec::new(),
+                    };
+                    for ch in text.chars() {
+                        if x + self.cell_w > limit {
+                            break;
+                        }
+                        if ch != ' ' {
+                            self.draw_char(rect.fb_w, rect.fb_h, x, y + 1, ch, palette.ansi[2]);
+                        }
+                        rendered.text.push(ch);
+                        rendered.char_bounds.push((x, x + self.cell_w));
+                        x += self.cell_w;
+                    }
+                    self.sv_rendered_lines.push(rendered);
                 }
             }
             y += row_h;
@@ -862,6 +1191,12 @@ impl Renderer {
         let mut x = start_x;
         let limit = start_x.saturating_add(max_w);
         let line_h = ((base.px * 1.25).ceil() as usize).max(self.cell_h);
+        let mut rendered = SvRenderedLine {
+            y_start: y.saturating_sub(1),
+            y_end: y + line_h,
+            text: String::new(),
+            char_bounds: Vec::new(),
+        };
 
         for span in spans {
             if x >= limit {
@@ -910,6 +1245,8 @@ impl Renderer {
                     break;
                 }
                 let adv = self.draw_char_scaled(rect.fb_w, rect.fb_h, x, y, ch, span_style);
+                rendered.text.push(ch);
+                rendered.char_bounds.push((x, x.saturating_add(adv)));
                 x = x.saturating_add(adv);
             }
 
@@ -945,6 +1282,7 @@ impl Renderer {
                 );
             }
         }
+        self.sv_rendered_lines.push(rendered);
     }
 
     fn draw_char_scaled(
@@ -1538,6 +1876,13 @@ fn draw_fallback_glyph(
         return;
     }
     fill_rect(fb, fb_w, fb_h, x, y, 5, 8, color, 200);
+}
+
+struct SvRenderedLine {
+    y_start: usize,
+    y_end: usize,
+    text: String,
+    char_bounds: Vec<(usize, usize)>,
 }
 
 #[derive(Copy, Clone)]

@@ -1,3 +1,4 @@
+mod clipboard;
 mod config;
 mod kitty;
 mod pty;
@@ -6,6 +7,7 @@ mod sv_panel;
 mod term;
 
 use anyhow::Result;
+use clipboard::{ClipboardManager, SelectionTarget, TextSelection};
 use config::SvelaConfig;
 use kitty::KittyDirectStore;
 use pty::PtySession;
@@ -34,8 +36,13 @@ struct SvelaApp {
     term: TerminalGrid,
     kitty: KittyDirectStore,
     sv_panel: SidePreviewPanel,
+    clipboard: ClipboardManager,
+    selection: Option<TextSelection>,
+    selecting: bool,
+    selection_moved: bool,
     modifiers: ModifiersState,
     cursor_x: f64,
+    cursor_y: f64,
     dragging_divider: bool,
 }
 
@@ -53,8 +60,13 @@ impl SvelaApp {
             term: TerminalGrid::new(96, 28, palette),
             kitty: KittyDirectStore::default(),
             sv_panel: SidePreviewPanel::new(width_pct, word_wrap),
+            clipboard: ClipboardManager::new(),
+            selection: None,
+            selecting: false,
+            selection_moved: false,
             modifiers: ModifiersState::empty(),
             cursor_x: 0.0,
+            cursor_y: 0.0,
             dragging_divider: false,
         }
     }
@@ -78,9 +90,52 @@ impl SvelaApp {
             PreviewCommand::Open(path) => {
                 if let Err(err) = self.sv_panel.open_path(&path) {
                     eprintln!("sv preview error: {err}");
+                } else if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+                    self.selection = None;
                 }
             }
-            PreviewCommand::Close => self.sv_panel.dismiss(),
+            PreviewCommand::Close => {
+                self.sv_panel.dismiss();
+                if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+                    self.selection = None;
+                }
+            }
+        }
+    }
+
+    fn paste_text_to_pty(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n");
+        let payload = if self.term.bracketed_paste {
+            format!("\x1b[200~{normalized}\x1b[201~").into_bytes()
+        } else {
+            normalized.replace('\n', "\r").into_bytes()
+        };
+        if self.term.scroll_offset() > 0 {
+            self.term.scroll_to_bottom();
+        }
+        if let Some(pty) = &mut self.pty {
+            let _ = pty.write_bytes(&payload);
+        }
+    }
+
+    fn copy_active_selection(&mut self) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let (start, end) = sel.ordered();
+        let text = match sel.target {
+            SelectionTarget::Terminal => self.term.extract_selection(start, end),
+            SelectionTarget::SvPanel => self
+                .renderer
+                .as_ref()
+                .map(|r| r.extract_sv_selection(start, end))
+                .unwrap_or_default(),
+        };
+        if !text.is_empty() {
+            self.clipboard.copy(text);
         }
     }
 
@@ -243,12 +298,34 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_x = position.x;
+                self.cursor_y = position.y;
                 if self.dragging_divider {
                     if let Some(win) = &self.window {
                         let total_w = win.inner_size().width.max(1) as f32;
                         let right_w = (total_w - position.x as f32).max(0.0);
                         self.sv_panel.set_width_pct((right_w / total_w) * 100.0);
+                        if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+                            self.selection = None;
+                        }
                         win.request_redraw();
+                    }
+                } else if self.selecting {
+                    if let (Some(sel), Some(renderer)) = (&mut self.selection, &self.renderer) {
+                        let next_pt = match sel.target {
+                            SelectionTarget::Terminal => {
+                                renderer.hit_test_terminal(position.x, position.y, &self.config, &self.term)
+                            }
+                            SelectionTarget::SvPanel => renderer.hit_test_sv_panel(position.x, position.y),
+                        };
+                        if let Some(pt) = next_pt {
+                            if pt != sel.focus {
+                                sel.focus = pt;
+                                self.selection_moved = true;
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -257,18 +334,94 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                if state == ElementState::Pressed && self.sv_panel.is_open() {
-                    if let Some(win) = &self.window {
-                        let divider_x = self.sv_panel.divider_x(win.inner_size().width as f32);
-                        if (self.cursor_x as f32 - divider_x).abs() <= 10.0 {
-                            self.dragging_divider = true;
+                if state == ElementState::Pressed {
+                    if self.clipboard.is_open() {
+                        let hit = self
+                            .renderer
+                            .as_ref()
+                            .and_then(|r| r.hit_test_clipboard_entry(self.cursor_x, self.cursor_y));
+                        if let Some(idx) = hit {
+                            if let Some(text) = self.clipboard.select_index(idx) {
+                                self.paste_text_to_pty(&text);
+                            }
+                        } else {
+                            self.clipboard.close_history();
+                        }
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                        return;
+                    }
+
+                    if self.sv_panel.is_open() {
+                        if let Some(win) = &self.window {
+                            let divider_x = self.sv_panel.divider_x(win.inner_size().width as f32);
+                            if (self.cursor_x as f32 - divider_x).abs() <= 10.0 {
+                                self.dragging_divider = true;
+                                return;
+                            }
+                            if (self.cursor_x as f32) > divider_x {
+                                if let Some(pt) = self
+                                    .renderer
+                                    .as_ref()
+                                    .and_then(|r| r.hit_test_sv_panel(self.cursor_x, self.cursor_y))
+                                {
+                                    self.selection = Some(TextSelection {
+                                        target: SelectionTarget::SvPanel,
+                                        anchor: pt,
+                                        focus: pt,
+                                    });
+                                    self.selecting = true;
+                                    self.selection_moved = false;
+                                } else {
+                                    self.selection = None;
+                                }
+                                win.request_redraw();
+                                return;
+                            }
                         }
                     }
+
+                    if let Some(pt) = self.renderer.as_ref().and_then(|r| {
+                        r.hit_test_terminal(self.cursor_x, self.cursor_y, &self.config, &self.term)
+                    }) {
+                        self.selection = Some(TextSelection {
+                            target: SelectionTarget::Terminal,
+                            anchor: pt,
+                            focus: pt,
+                        });
+                        self.selecting = true;
+                        self.selection_moved = false;
+                    } else {
+                        self.selection = None;
+                    }
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
                 } else {
+                    if self.selecting && !self.selection_moved {
+                        self.selection = None;
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                    }
+                    self.selecting = false;
                     self.dragging_divider = false;
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.clipboard.is_open() {
+                    let step = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => if y > 0.0 { -1 } else { 1 },
+                        MouseScrollDelta::PixelDelta(pos) => if pos.y > 0.0 { -1 } else { 1 },
+                    };
+                    self.clipboard.move_selection(step);
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
                 let over_sv = if self.sv_panel.is_open() {
                     self.window
                         .as_ref()
@@ -294,6 +447,9 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         }
                     };
                     self.sv_panel.scroll_by(lines);
+                    if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+                        self.selection = None;
+                    }
                 } else {
                     // Scroll wheel up (y > 0) moves up into terminal scrollback history
                     let lines = match delta {
@@ -318,12 +474,90 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 event: key_event,
                 ..
             } if key_event.state == ElementState::Pressed => {
+                let is_c = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("c"))
+                    || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyC);
+                let is_v = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+                    || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyV);
+
+                // Ctrl+Super(Win)+V toggles the interactive Clipboard History overlay
+                if self.modifiers.control_key() && self.modifiers.super_key() && is_v {
+                    self.clipboard.toggle_history();
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
+                // Keyboard navigation while Clipboard History overlay is open
+                if self.clipboard.is_open() {
+                    match &key_event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.clipboard.close_history();
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            self.clipboard.move_selection(-1);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            self.clipboard.move_selection(1);
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            if let Some(text) = self.clipboard.confirm_selection() {
+                                self.paste_text_to_pty(&text);
+                            }
+                        }
+                        Key::Named(NamedKey::Delete) | Key::Named(NamedKey::Backspace) => {
+                            self.clipboard.delete_selected();
+                        }
+                        Key::Character(c) => {
+                            if c.eq_ignore_ascii_case("k") {
+                                self.clipboard.move_selection(-1);
+                            } else if c.eq_ignore_ascii_case("j") {
+                                self.clipboard.move_selection(1);
+                            } else if let Some(d) = c.chars().next().and_then(|ch| ch.to_digit(10)) {
+                                if (1..=9).contains(&d) {
+                                    if let Some(text) = self.clipboard.select_index((d - 1) as usize) {
+                                        self.paste_text_to_pty(&text);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
+                // Ctrl+Shift+C copies active text selection (Terminal or sv preview panel)
+                if self.modifiers.control_key() && self.modifiers.shift_key() && is_c {
+                    self.copy_active_selection();
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
+                // Ctrl+Shift+V pastes from system clipboard / history into the PTY
+                if self.modifiers.control_key() && self.modifiers.shift_key() && is_v {
+                    if let Some(text) = self.clipboard.paste() {
+                        self.paste_text_to_pty(&text);
+                    }
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
                 // ESC immediately dismisses the sv side preview panel
                 if self.sv_panel.is_open()
                     && self.config.sv_panel.dismiss_on_esc
                     && key_event.logical_key == Key::Named(NamedKey::Escape)
                 {
                     self.sv_panel.dismiss();
+                    if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+                        self.selection = None;
+                    }
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }
@@ -389,6 +623,9 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                             || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyW);
                         if is_w {
                             self.sv_panel.toggle_word_wrap();
+                            if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+                                self.selection = None;
+                            }
                             if let Some(win) = &self.window {
                                 win.request_redraw();
                             }
@@ -398,6 +635,9 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                             || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyM);
                         if is_m {
                             self.sv_panel.toggle_markdown_mode();
+                            if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+                                self.selection = None;
+                            }
                             if let Some(win) = &self.window {
                                 win.request_redraw();
                             }
@@ -475,7 +715,14 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
             }
             WindowEvent::RedrawRequested => {
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.render(&self.config, &self.term, &self.kitty, &self.sv_panel);
+                    renderer.render(
+                        &self.config,
+                        &self.term,
+                        &self.kitty,
+                        &self.sv_panel,
+                        self.selection,
+                        &self.clipboard,
+                    );
                 }
             }
             _ => {}

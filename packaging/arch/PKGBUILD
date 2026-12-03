@@ -19,6 +19,8 @@ depends=(
 )
 optdepends=(
   'ffmpeg: extract video frames in the sv preview panel'
+  'wl-clipboard: Wayland clipboard copy/paste (Ctrl+Shift+C / Ctrl+Shift+V)'
+  'xclip: X11 clipboard copy/paste (Ctrl+Shift+C / Ctrl+Shift+V)'
 )
 makedepends=(
   'cargo'

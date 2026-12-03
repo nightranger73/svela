@@ -1,3 +1,4 @@
+use crate::clipboard::GridPoint;
 use crate::config::ThemePalette;
 use crate::kitty::{KittyActionOutcome, KittyDirectStore};
 use crate::sv_panel::PreviewCommand;
@@ -71,6 +72,7 @@ pub struct TerminalGrid {
     pub cursor_x: usize,
     pub cursor_y: usize,
     pub cursor_visible: bool,
+    pub bracketed_paste: bool,
     pending_wrap: bool,
     saved_cursor: (usize, usize, [u8; 3], Option<[u8; 3]>, bool, bool),
     last_char: char,
@@ -101,6 +103,7 @@ impl TerminalGrid {
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: true,
+            bracketed_paste: false,
             pending_wrap: false,
             saved_cursor: (0, 0, palette.fg, None, false, false),
             last_char: ' ',
@@ -165,6 +168,55 @@ impl TerminalGrid {
 
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_offset = 0;
+    }
+
+    pub fn visible_to_abs_row(&self, vis_row: usize) -> usize {
+        if self.in_alt_screen() {
+            return vis_row;
+        }
+        let hist_len = self.scrollback.len();
+        let offset = self.scroll_offset.min(hist_len);
+        hist_len + vis_row - offset
+    }
+
+    pub fn extract_selection(&self, start: GridPoint, end: GridPoint) -> String {
+        let mut out_lines: Vec<String> = Vec::new();
+        let hist_len = if self.in_alt_screen() {
+            0
+        } else {
+            self.scrollback.len()
+        };
+
+        for abs_row in start.row..=end.row {
+            let c_start = if abs_row == start.row { start.col } else { 0 };
+            let c_end = if abs_row == end.row {
+                end.col.min(self.cols.saturating_sub(1))
+            } else {
+                self.cols.saturating_sub(1)
+            };
+            if c_start > c_end {
+                out_lines.push(String::new());
+                continue;
+            }
+            let mut line = String::new();
+            for col in c_start..=c_end {
+                let cell = if !self.in_alt_screen() && abs_row < hist_len {
+                    self.scrollback
+                        .get(abs_row)
+                        .and_then(|r| r.get(col).copied())
+                } else {
+                    let grid_r = abs_row.saturating_sub(hist_len);
+                    self.cells.get(grid_r * self.cols + col).copied()
+                };
+                if let Some(c) = cell {
+                    if !c.continuation {
+                        line.push(if c.ch == '\0' { ' ' } else { c.ch });
+                    }
+                }
+            }
+            out_lines.push(line.trim_end().to_string());
+        }
+        out_lines.join("\n")
     }
 
     pub fn visible_cell(&self, row: usize, col: usize) -> Cell {
@@ -740,6 +792,9 @@ impl TerminalGrid {
                                 self.leave_alt_screen(true);
                             }
                         }
+                        2004 => {
+                            self.bracketed_paste = enable;
+                        }
                         _ => {}
                     }
                 }
@@ -1209,5 +1264,20 @@ mod tests {
         // Leave alt screen (?1049l) restores primary shell screen
         grid.feed(b"\x1b[?1049l", &mut kitty, 9, 19, 260);
         assert_eq!(grid.visible_cell(0, 0).ch, 's');
+    }
+
+    #[test]
+    fn extracts_selection_and_tracks_bracketed_paste() {
+        let mut grid = TerminalGrid::new(20, 4, ThemePreset::TokyoNight.palette());
+        let mut kitty = KittyDirectStore::default();
+        grid.feed(b"\x1b[?2004hhello world\r\nsecond line", &mut kitty, 9, 19, 260);
+        assert!(grid.bracketed_paste);
+        let text = grid.extract_selection(
+            GridPoint { row: 0, col: 6 },
+            GridPoint { row: 1, col: 5 },
+        );
+        assert_eq!(text, "world\nsecond");
+        grid.feed(b"\x1b[?2004l", &mut kitty, 9, 19, 260);
+        assert!(!grid.bracketed_paste);
     }
 }
