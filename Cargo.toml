@@ -3,7 +3,7 @@ name = "svela"
 version = "0.1.0"
 edition = "2021"
 description = "Minimal Linux terminal in Rust with kitty-direct graphics support and sv side preview panel"
-license = "MIT"
+license = "GPL-2.0-only"
 repository = "https://github.com/nightranger73/svela"
 keywords = ["terminal", "linux", "wayland", "kitty", "rust"]
 
