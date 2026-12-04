@@ -284,10 +284,11 @@ impl SvelaApp {
         if let Some(renderer) = &mut self.renderer {
             renderer.set_font_size(self.font_size_pt, self.config.font.line_height);
         }
-        if let Some(win) = &self.window {
-            let size = win.inner_size();
+        if let Some(size) = self.window.as_ref().map(|win| win.inner_size()) {
             self.sync_grid_size(size.width, size.height);
-            win.request_redraw();
+            if let Some(win) = &self.window {
+                win.request_redraw();
+            }
         }
     }
 
@@ -324,8 +325,7 @@ impl SvelaApp {
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_font_size(self.font_size_pt, self.config.font.line_height);
             }
-            if let Some(win) = &self.window {
-                let size = win.inner_size();
+            if let Some(size) = self.window.as_ref().map(|win| win.inner_size()) {
                 self.sync_grid_size(size.width, size.height);
             }
         }
@@ -870,8 +870,8 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     }
 
                     if self.sv_panel.is_open() {
-                        if let Some(win) = &self.window {
-                            let divider_x = self.sv_panel.divider_x(win.inner_size().width as f32);
+                        if let Some(win_w) = self.window.as_ref().map(|win| win.inner_size().width as f32) {
+                            let divider_x = self.sv_panel.divider_x(win_w);
                             if (self.cursor_x as f32 - divider_x).abs() <= 10.0 {
                                 self.dragging_divider = true;
                                 self.update_cursor_icon();
@@ -893,7 +893,9 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                 } else {
                                     self.selection = None;
                                 }
-                                win.request_redraw();
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
                                 return;
                             }
                         }
