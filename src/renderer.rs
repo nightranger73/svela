@@ -1,8 +1,9 @@
 use crate::clipboard::{ClipboardManager, GridPoint, SelectionTarget, TextSelection};
 use crate::config::{SvelaConfig, ThemePalette};
+use crate::dir_tree::DirTreePanel;
 use crate::kitty::KittyDirectStore;
 use crate::sv_panel::{PreviewPayload, SidePreviewPanel, SV_CACHE_ID_BASE};
-use crate::term::TerminalGrid;
+use crate::term::{CursorShape, TerminalGrid};
 use anyhow::Result;
 use fontdue::{Font, FontSettings, Metrics};
 use image::imageops::FilterType;
@@ -13,6 +14,20 @@ use std::process::Command;
 use std::sync::Arc;
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
+
+pub struct SearchOverlayState<'a> {
+    pub query: &'a str,
+    pub matches: &'a [(usize, usize, usize)],
+    pub active_idx: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirTreeHit {
+    Outside,
+    Inside,
+    RowToggle(usize),
+    RowActivate(usize),
+}
 
 const BLIT_WGSL: &str = r#"
 struct VsOut {
@@ -64,12 +79,15 @@ pub struct Renderer {
     probed_fallback_chars: HashSet<char>,
     glyph_cache: HashMap<(char, u32), (Metrics, Vec<u8>)>,
     scaled_image_cache: HashMap<(u64, usize, usize), Vec<u8>>,
+    scale_factor: f32,
     cell_w: usize,
     cell_h: usize,
     baseline: usize,
     font_px: f32,
     sv_rendered_lines: Vec<SvRenderedLine>,
     clipboard_row_rects: Vec<(usize, usize, usize, usize, usize)>,
+    dir_tree_row_rects: Vec<(usize, usize, usize, usize, usize, usize)>,
+    dir_tree_panel_w: usize,
 }
 
 impl Renderer {
@@ -223,13 +241,34 @@ impl Renderer {
             probed_fallback_chars: HashSet::new(),
             glyph_cache: HashMap::new(),
             scaled_image_cache: HashMap::new(),
+            scale_factor,
             cell_w,
             cell_h,
             baseline,
             font_px,
             sv_rendered_lines: Vec::new(),
             clipboard_row_rects: Vec::new(),
+            dir_tree_row_rects: Vec::new(),
+            dir_tree_panel_w: 0,
         })
+    }
+
+    pub fn set_font_size(&mut self, pt: f32, line_height: f32) {
+        let font_px = pt.clamp(8.0, 36.0) * self.scale_factor * 1.15;
+        let (cell_w, cell_h, baseline) = if let Some(f) = self.fonts.first() {
+            let (m, _) = f.rasterize('0', font_px);
+            let cw = (m.advance_width.round() as usize).max(6);
+            let ch = ((font_px * line_height.clamp(1.1, 2.2)).round() as usize).max(12);
+            let base = (font_px * 0.90).round() as usize;
+            (cw, ch, base.min(ch.saturating_sub(2)))
+        } else {
+            (8, 16, 12)
+        };
+        self.font_px = font_px;
+        self.cell_w = cell_w;
+        self.cell_h = cell_h;
+        self.baseline = baseline;
+        self.glyph_cache.clear();
     }
 
     pub fn cell_size(&self) -> (usize, usize) {
@@ -377,6 +416,26 @@ impl Renderer {
         None
     }
 
+    pub fn hit_test_dir_tree(&self, mx: f64, my: f64) -> DirTreeHit {
+        if mx < 0.0 || my < 0.0 || self.dir_tree_panel_w == 0 {
+            return DirTreeHit::Outside;
+        }
+        let ux = mx.round() as usize;
+        let uy = my.round() as usize;
+        if ux > self.dir_tree_panel_w {
+            return DirTreeHit::Outside;
+        }
+        for &(x, y, w, h, toggle_end_x, idx) in &self.dir_tree_row_rects {
+            if ux >= x && ux < x + w && uy >= y && uy < y + h {
+                if ux <= toggle_end_x {
+                    return DirTreeHit::RowToggle(idx);
+                }
+                return DirTreeHit::RowActivate(idx);
+            }
+        }
+        DirTreeHit::Inside
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -384,8 +443,10 @@ impl Renderer {
         term: &TerminalGrid,
         kitty: &KittyDirectStore,
         panel: &SidePreviewPanel,
+        dir_tree: &DirTreePanel,
         selection: Option<TextSelection>,
         clipboard: &ClipboardManager,
+        search: Option<SearchOverlayState<'_>>,
     ) {
         let w = self.surface_config.width as usize;
         let h = self.surface_config.height as usize;
@@ -430,7 +491,7 @@ impl Renderer {
             );
         }
 
-        // 3. Render character grid (live or scrollback) with geometric blocks and font fallback
+        // 3. Render character grid (live or scrollback) with SGR styles, search matches, and font fallback
         for r in 0..term.rows {
             let py = pad + r * self.cell_h;
             if py >= h {
@@ -449,6 +510,17 @@ impl Renderer {
                 if let Some(bg) = cell.bg {
                     fill_rect(&mut self.fb_pixels, w, h, px, py, self.cell_w, self.cell_h, bg, 255);
                 }
+                if let Some(ref s) = search {
+                    for (idx, &(m_row, m_start, m_end)) in s.matches.iter().enumerate() {
+                        if m_row == abs_row && c >= m_start && c <= m_end {
+                            let is_active = idx == s.active_idx;
+                            let hl = if is_active { palette.accent } else { [224, 175, 104] };
+                            let alpha = if is_active { 165 } else { 85 };
+                            fill_rect(&mut self.fb_pixels, w, h, px, py, self.cell_w, self.cell_h, hl, alpha);
+                            break;
+                        }
+                    }
+                }
                 if let Some(sel) = selection {
                     if sel.contains(SelectionTarget::Terminal, abs_row, c) {
                         fill_rect(
@@ -464,8 +536,28 @@ impl Renderer {
                         );
                     }
                 }
+                let fg = if cell.dim {
+                    [
+                        ((cell.fg[0] as f32) * 0.62) as u8,
+                        ((cell.fg[1] as f32) * 0.62) as u8,
+                        ((cell.fg[2] as f32) * 0.62) as u8,
+                    ]
+                } else {
+                    cell.fg
+                };
                 if cell.ch != ' ' && cell.ch != '\0' {
-                    self.draw_char(w, h, px, py, cell.ch, cell.fg);
+                    self.draw_cell_char(w, h, px, py, cell.ch, fg, cell.bold, cell.italic);
+                }
+                if cell.underline {
+                    let uy = (py + self.baseline + 2).min(py + self.cell_h.saturating_sub(1));
+                    fill_rect(&mut self.fb_pixels, w, h, px, uy, self.cell_w, 1, fg, 220);
+                } else if cell.hyperlink_id.is_some() {
+                    let uy = (py + self.baseline + 2).min(py + self.cell_h.saturating_sub(1));
+                    fill_rect(&mut self.fb_pixels, w, h, px, uy, self.cell_w, 1, palette.accent, 120);
+                }
+                if cell.strikethrough {
+                    let sy = py + (self.cell_h / 2);
+                    fill_rect(&mut self.fb_pixels, w, h, px, sy, self.cell_w, 1, fg, 210);
                 }
             }
         }
@@ -489,21 +581,51 @@ impl Renderer {
             );
         }
 
-        // Block cursor visible only on the live view (scroll_offset == 0)
+        // Cursor visible only on the live view (scroll_offset == 0) honoring DECSCUSR shape
         if term.cursor_visible && scroll_off == 0 {
             let cur_x = pad + term.cursor_x.min(term.cols.saturating_sub(1)) * self.cell_w;
             let cur_y = pad + term.cursor_y.min(term.rows.saturating_sub(1)) * self.cell_h;
-            fill_rect(
-                &mut self.fb_pixels,
-                w,
-                h,
-                cur_x,
-                cur_y,
-                self.cell_w.max(2),
-                self.cell_h,
-                palette.cursor,
-                195,
-            );
+            match term.cursor_shape {
+                CursorShape::Block => {
+                    fill_rect(
+                        &mut self.fb_pixels,
+                        w,
+                        h,
+                        cur_x,
+                        cur_y,
+                        self.cell_w.max(2),
+                        self.cell_h,
+                        palette.cursor,
+                        195,
+                    );
+                }
+                CursorShape::Underline => {
+                    fill_rect(
+                        &mut self.fb_pixels,
+                        w,
+                        h,
+                        cur_x,
+                        cur_y + self.cell_h.saturating_sub(3),
+                        self.cell_w.max(2),
+                        3,
+                        palette.cursor,
+                        235,
+                    );
+                }
+                CursorShape::Bar => {
+                    fill_rect(
+                        &mut self.fb_pixels,
+                        w,
+                        h,
+                        cur_x,
+                        cur_y,
+                        2,
+                        self.cell_h,
+                        palette.cursor,
+                        235,
+                    );
+                }
+            }
         }
 
         // Minimal right-edge scrollbar indicator when viewing scrollback history
@@ -535,7 +657,19 @@ impl Renderer {
             self.draw_sv_overlay(w, h, cfg, &palette, panel, payload, selection);
         }
 
-        // 4b. Render interactive Clipboard History overlay (Ctrl+Super+V)
+        // 4a. Render left Folder Tree drawer (Ctrl+Super+D)
+        self.dir_tree_row_rects.clear();
+        self.dir_tree_panel_w = 0;
+        if dir_tree.is_open() {
+            self.draw_dir_tree_overlay(w, h, &palette, dir_tree);
+        }
+
+        // 4b. Render floating scrollback search bar (Ctrl+Shift+F)
+        if let Some(search_state) = search {
+            self.draw_search_overlay(w, h, &palette, search_state);
+        }
+
+        // 4c. Render interactive Clipboard History overlay (Ctrl+Super+V)
         self.clipboard_row_rects.clear();
         if clipboard.is_open() {
             self.draw_clipboard_overlay(w, h, &palette, clipboard);
@@ -701,32 +835,35 @@ impl Renderer {
         fill_rect(&mut self.fb_pixels, w, h, panel_x, 0, 2, h, palette.accent, 180);
 
         let header_h = (self.cell_h + 18).max(36);
+        let watch_tag = if panel.is_watching() { " [WATCH]" } else { "" };
+        let sibling_tag = panel
+            .sibling_position()
+            .map(|(cur, total)| format!("  [{cur}/{total} · ←/→]"))
+            .unwrap_or_default();
         let title = match payload {
             PreviewPayload::Text { path, is_markdown, .. } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                 if *is_markdown {
                     format!(
-                        "{}  |  {} (Alt+M)  |  Wrap: {} (Alt+W)  |  ESC",
-                        name,
+                        "{name}{watch_tag}{sibling_tag}  |  {} (Alt+M)  |  Wrap: {} (Alt+W)  |  ESC",
                         if panel.render_markdown() { "Markdown" } else { "Source" },
                         if panel.word_wrap() { "On" } else { "Off" }
                     )
                 } else {
                     format!(
-                        "{}  |  Wrap: {} (Alt+W)  |  ESC to close",
-                        name,
+                        "{name}{watch_tag}{sibling_tag}  |  Wrap: {} (Alt+W)  |  ESC",
                         if panel.word_wrap() { "On" } else { "Off" }
                     )
                 }
             }
             PreviewPayload::Image { path, width, height, .. } => format!(
-                "{} ({}x{})  |  ESC to close",
+                "{} ({}x{}){watch_tag}{sibling_tag}  |  ESC",
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("image"),
                 width,
                 height
             ),
             PreviewPayload::Video { path, .. } => format!(
-                "{} (video)  |  ESC to close",
+                "{} (video){watch_tag}{sibling_tag}  |  ESC",
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("video")
             ),
         };
@@ -740,7 +877,12 @@ impl Renderer {
         let body_h = h.saturating_sub(body_y + 16);
 
         match payload {
-            PreviewPayload::Text { lines, is_markdown, .. } => {
+            PreviewPayload::Text {
+                lines,
+                is_markdown,
+                highlight_line,
+                ..
+            } => {
                 if *is_markdown && panel.render_markdown() {
                     let rect = PanelRect {
                         fb_w: w,
@@ -775,6 +917,10 @@ impl Renderer {
                     let text_max_w = body_w.saturating_sub((gutter_chars + 1) * self.cell_w);
                     for (row_i, (lineno, text)) in visual_rows.iter().skip(start).take(max_visible).enumerate() {
                         let y = body_y + row_i * self.cell_h;
+                        if highlight_line.is_some() && *lineno == *highlight_line {
+                            fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, panel_w.saturating_sub(8), self.cell_h, palette.accent, 48);
+                            fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, 3, self.cell_h, palette.accent, 220);
+                        }
                         if let Some(n) = lineno {
                             let num = format!("{:>4}", n);
                             self.draw_text_line(w, h, body_x, y, &num, palette.muted, gutter_chars * self.cell_w);
@@ -901,6 +1047,51 @@ impl Renderer {
         }
     }
 
+    fn draw_search_overlay(
+        &mut self,
+        w: usize,
+        h: usize,
+        palette: &ThemePalette,
+        search: SearchOverlayState<'_>,
+    ) {
+        let bar_w = 380usize.min(w.saturating_sub(24));
+        let bar_h = (self.cell_h + 14).max(32);
+        let bar_x = w.saturating_sub(bar_w + 14);
+        let bar_y = 12usize;
+
+        fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y, bar_w, bar_h, palette.panel_bg, 248);
+        fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y, bar_w, 2, palette.accent, 240);
+        fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y + bar_h.saturating_sub(1), bar_w, 1, palette.border, 255);
+        fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y, 1, bar_h, palette.border, 255);
+        fill_rect(&mut self.fb_pixels, w, h, bar_x + bar_w.saturating_sub(1), bar_y, 1, bar_h, palette.border, 255);
+
+        let count_str = if search.matches.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", search.active_idx + 1, search.matches.len())
+        };
+        let prompt = format!("Find: {}_", search.query);
+        let count_w = (count_str.len() + 2) * self.cell_w;
+        self.draw_text_line(
+            w,
+            h,
+            bar_x + 10,
+            bar_y + 7,
+            &prompt,
+            palette.fg,
+            bar_w.saturating_sub(count_w + 18),
+        );
+        self.draw_text_line(
+            w,
+            h,
+            bar_x + bar_w.saturating_sub(count_w + 4),
+            bar_y + 7,
+            &count_str,
+            palette.accent,
+            count_w,
+        );
+    }
+
     fn draw_clipboard_overlay(
         &mut self,
         w: usize,
@@ -908,68 +1099,96 @@ impl Renderer {
         palette: &ThemePalette,
         clipboard: &ClipboardManager,
     ) {
-        // Dim full terminal backdrop
         fill_rect(&mut self.fb_pixels, w, h, 0, 0, w, h, [4, 7, 13], 150);
 
-        let modal_w = (w.saturating_sub(64)).clamp(320, 660).min(w);
-        let modal_h = (h.saturating_sub(64)).clamp(220, 440).min(h);
+        let modal_w = (w.saturating_sub(64)).clamp(340, 680).min(w);
+        let modal_h = (h.saturating_sub(64)).clamp(240, 460).min(h);
         let modal_x = (w.saturating_sub(modal_w)) / 2;
         let modal_y = (h.saturating_sub(modal_h)) / 2;
 
-        // Card surface + border
         fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, modal_w, modal_h, palette.panel_bg, 250);
         fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, modal_w, 2, palette.accent, 235);
         fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y + modal_h.saturating_sub(1), modal_w, 1, palette.border, 255);
         fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, 1, modal_h, palette.border, 255);
         fill_rect(&mut self.fb_pixels, w, h, modal_x + modal_w.saturating_sub(1), modal_y, 1, modal_h, palette.border, 255);
 
-        let header_h = (self.cell_h + 16).max(34);
+        let header_h = (self.cell_h + 14).max(32);
+        let filter_h = (self.cell_h + 12).max(28);
         let footer_h = (self.cell_h + 14).max(30);
+        let visible_indices = clipboard.filtered_indices();
+        let entries = clipboard.entries();
+
         let title = format!(
-            "Clipboard History ({})  —  Ctrl+Super+V",
-            clipboard.entries().len()
+            "Clipboard History ({}/{})  —  Ctrl+Super+V",
+            visible_indices.len(),
+            entries.len()
         );
         self.draw_text_line(
             w,
             h,
             modal_x + 14,
-            modal_y + 9,
+            modal_y + 8,
             &title,
             palette.accent,
             modal_w.saturating_sub(28),
         );
         fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y + header_h, modal_w, 1, palette.border, 255);
 
-        let list_x = modal_x + 10;
-        let list_y = modal_y + header_h + 8;
-        let list_w = modal_w.saturating_sub(20);
-        let list_h = modal_h.saturating_sub(header_h + footer_h + 16);
-        let row_h = (self.cell_h + 10).max(26);
-        let entries = clipboard.entries();
+        // Live search filter bar
+        let filter_y = modal_y + header_h + 1;
+        fill_rect(&mut self.fb_pixels, w, h, modal_x + 1, filter_y, modal_w.saturating_sub(2), filter_h, palette.bg, 140);
+        let filter_str = clipboard.filter();
+        let (filter_label, filter_color) = if filter_str.is_empty() {
+            ("Filter: type to search snippets...".to_string(), palette.muted)
+        } else {
+            (format!("Filter: {filter_str}_"), palette.fg)
+        };
+        self.draw_text_line(
+            w,
+            h,
+            modal_x + 14,
+            filter_y + 6,
+            &filter_label,
+            filter_color,
+            modal_w.saturating_sub(28),
+        );
+        fill_rect(&mut self.fb_pixels, w, h, modal_x, filter_y + filter_h, modal_w, 1, palette.border, 255);
 
-        if entries.is_empty() {
+        let list_x = modal_x + 10;
+        let list_y = filter_y + filter_h + 6;
+        let list_w = modal_w.saturating_sub(20);
+        let list_h = modal_h.saturating_sub(header_h + filter_h + footer_h + 14);
+        let row_h = (self.cell_h + 10).max(26);
+
+        if visible_indices.is_empty() {
+            let empty_msg = if entries.is_empty() {
+                "History is empty. Select text and press Ctrl+Shift+C."
+            } else {
+                "No snippets match your filter."
+            };
             self.draw_text_line(
                 w,
                 h,
                 list_x + 8,
                 list_y + 8,
-                "History is empty. Select text and press Ctrl+Shift+C.",
+                empty_msg,
                 palette.muted,
                 list_w.saturating_sub(16),
             );
         } else {
             let max_visible = (list_h / row_h).max(1);
-            let selected = clipboard.selected().min(entries.len().saturating_sub(1));
+            let selected = clipboard.selected().min(visible_indices.len().saturating_sub(1));
             let start = if selected >= max_visible {
                 selected + 1 - max_visible
             } else {
                 0
             };
 
-            for (vis_i, entry) in entries.iter().skip(start).take(max_visible).enumerate() {
-                let idx = start + vis_i;
-                let ry = list_y + vis_i * row_h;
-                let is_sel = idx == selected;
+            for (vis_offset, &real_idx) in visible_indices.iter().skip(start).take(max_visible).enumerate() {
+                let vis_idx = start + vis_offset;
+                let entry = &entries[real_idx];
+                let ry = list_y + vis_offset * row_h;
+                let is_sel = vis_idx == selected;
                 if is_sel {
                     fill_rect(&mut self.fb_pixels, w, h, list_x, ry, list_w, row_h.saturating_sub(2), palette.accent, 65);
                     fill_rect(&mut self.fb_pixels, w, h, list_x, ry, 3, row_h.saturating_sub(2), palette.accent, 235);
@@ -977,23 +1196,40 @@ impl Renderer {
                     fill_rect(&mut self.fb_pixels, w, h, list_x, ry, list_w, row_h.saturating_sub(2), palette.bg, 90);
                 }
                 self.clipboard_row_rects
-                    .push((list_x, ry, list_w, row_h.saturating_sub(2), idx));
+                    .push((list_x, ry, list_w, row_h.saturating_sub(2), vis_idx));
 
-                let badge = if idx < 9 {
-                    format!("{}.", idx + 1)
+                let mut text_x = list_x + 10;
+                if entry.pinned {
+                    self.draw_text_line(
+                        w,
+                        h,
+                        text_x,
+                        ry + 4,
+                        "[PIN]",
+                        palette.ansi[3],
+                        self.cell_w * 6,
+                    );
+                    text_x += self.cell_w * 6;
                 } else {
-                    "· ".to_string()
-                };
-                self.draw_text_line(
-                    w,
-                    h,
-                    list_x + 10,
-                    ry + 4,
-                    &badge,
-                    palette.accent,
-                    self.cell_w * 3,
-                );
+                    let badge = if vis_idx < 9 {
+                        format!("{}.", vis_idx + 1)
+                    } else {
+                        "· ".to_string()
+                    };
+                    self.draw_text_line(
+                        w,
+                        h,
+                        text_x,
+                        ry + 4,
+                        &badge,
+                        palette.accent,
+                        self.cell_w * 3,
+                    );
+                    text_x += self.cell_w * 3;
+                }
+
                 let single_line: String = entry
+                    .text
                     .chars()
                     .take(160)
                     .map(|c| match c {
@@ -1003,15 +1239,14 @@ impl Renderer {
                         other => other,
                     })
                     .collect();
-                let preview_x = list_x + 10 + self.cell_w * 3;
                 self.draw_text_line(
                     w,
                     h,
-                    preview_x,
+                    text_x,
                     ry + 4,
                     &single_line,
                     if is_sel { palette.ansi[15] } else { palette.fg },
-                    list_w.saturating_sub(18 + self.cell_w * 3),
+                    list_w.saturating_sub(text_x.saturating_sub(list_x) + 8),
                 );
             }
         }
@@ -1023,9 +1258,190 @@ impl Renderer {
             h,
             modal_x + 14,
             footer_y + 7,
-            "↑/↓ select  ·  Enter or 1-9 paste  ·  Del remove  ·  ESC close",
+            "Type to filter · ↑/↓ select · Enter paste · Tab pin · Del remove · ESC",
             palette.muted,
             modal_w.saturating_sub(28),
+        );
+    }
+
+    fn draw_dir_tree_overlay(
+        &mut self,
+        w: usize,
+        h: usize,
+        palette: &ThemePalette,
+        dir_tree: &DirTreePanel,
+    ) {
+        let panel_w = (dir_tree.panel_width(w as f32).round() as usize).min(w);
+        self.dir_tree_panel_w = panel_w;
+
+        // Drawer surface and crisp right accent border
+        fill_rect(&mut self.fb_pixels, w, h, 0, 0, panel_w, h, palette.panel_bg, 248);
+        fill_rect(
+            &mut self.fb_pixels,
+            w,
+            h,
+            panel_w.saturating_sub(2),
+            0,
+            2,
+            h,
+            palette.accent,
+            215,
+        );
+
+        let header_h = (self.cell_h * 2 + 18).max(48);
+        let footer_h = (self.cell_h + 14).max(30);
+
+        let header_title = if dir_tree.show_hidden() {
+            "Folders [.*]  —  Ctrl+Super+D"
+        } else {
+            "Folders  —  Ctrl+Super+D"
+        };
+        self.draw_text_line(
+            w,
+            h,
+            14,
+            8,
+            header_title,
+            palette.accent,
+            panel_w.saturating_sub(28),
+        );
+        let root_str = dir_tree.display_root();
+        self.draw_text_line(
+            w,
+            h,
+            14,
+            8 + self.cell_h + 2,
+            &root_str,
+            palette.muted,
+            panel_w.saturating_sub(28),
+        );
+        fill_rect(&mut self.fb_pixels, w, h, 0, header_h, panel_w, 1, palette.border, 255);
+
+        let list_y = header_h + 6;
+        let list_h = h.saturating_sub(header_h + footer_h + 12);
+        let row_h = (self.cell_h + 8).max(24);
+        let entries = dir_tree.entries();
+
+        if entries.is_empty() {
+            self.draw_text_line(
+                w,
+                h,
+                14,
+                list_y + 8,
+                "(No subdirectories)",
+                palette.muted,
+                panel_w.saturating_sub(28),
+            );
+        } else {
+            let max_visible = (list_h / row_h).max(1);
+            let selected = dir_tree.selected().min(entries.len().saturating_sub(1));
+            let start = if selected >= max_visible {
+                selected + 1 - max_visible
+            } else {
+                0
+            };
+
+            for (vis_offset, entry) in entries.iter().skip(start).take(max_visible).enumerate() {
+                let idx = start + vis_offset;
+                let ry = list_y + vis_offset * row_h;
+                let is_sel = idx == selected;
+                let is_active_cwd = !entry.is_parent && entry.path == dir_tree.active_cwd();
+
+                if is_sel {
+                    fill_rect(
+                        &mut self.fb_pixels,
+                        w,
+                        h,
+                        6,
+                        ry,
+                        panel_w.saturating_sub(14),
+                        row_h.saturating_sub(2),
+                        palette.accent,
+                        65,
+                    );
+                    fill_rect(
+                        &mut self.fb_pixels,
+                        w,
+                        h,
+                        6,
+                        ry,
+                        3,
+                        row_h.saturating_sub(2),
+                        palette.accent,
+                        235,
+                    );
+                }
+
+                let indent_px = 14 + entry.depth * (self.cell_w * 2);
+                let toggle_end_x = if !entry.is_parent && entry.has_children {
+                    indent_px + self.cell_w * 2
+                } else {
+                    0
+                };
+                self.dir_tree_row_rects.push((
+                    6,
+                    ry,
+                    panel_w.saturating_sub(14),
+                    row_h.saturating_sub(2),
+                    toggle_end_x,
+                    idx,
+                ));
+
+                let prefix = if entry.is_parent {
+                    "↑ "
+                } else if entry.has_children {
+                    if entry.expanded { "▾ " } else { "▸ " }
+                } else {
+                    "· "
+                };
+                let prefix_color = if is_sel { palette.accent } else { palette.muted };
+                self.draw_text_line(
+                    w,
+                    h,
+                    indent_px,
+                    ry + 4,
+                    prefix,
+                    prefix_color,
+                    self.cell_w * 2 + 4,
+                );
+
+                let label_x = indent_px + self.cell_w * 2;
+                let label = if entry.is_parent {
+                    "..".to_string()
+                } else if is_active_cwd {
+                    format!("{}/  ●", entry.name)
+                } else {
+                    format!("{}/", entry.name)
+                };
+                let label_color = if is_active_cwd {
+                    palette.ansi[2]
+                } else if is_sel {
+                    palette.ansi[15]
+                } else {
+                    palette.fg
+                };
+                self.draw_text_line(
+                    w,
+                    h,
+                    label_x,
+                    ry + 4,
+                    &label,
+                    label_color,
+                    panel_w.saturating_sub(label_x + 12),
+                );
+            }
+        }
+
+        let footer_y = h.saturating_sub(footer_h);
+        fill_rect(&mut self.fb_pixels, w, h, 0, footer_y, panel_w, 1, palette.border, 255);
+        self.draw_text_line(
+            w,
+            h,
+            12,
+            footer_y + 7,
+            "Enter cd · ←/→ fold · Bksp up · . hidden · Esc",
+            palette.muted,
+            panel_w.saturating_sub(24),
         );
     }
 
@@ -1434,6 +1850,21 @@ impl Renderer {
         ch: char,
         color: [u8; 3],
     ) {
+        self.draw_cell_char(fb_w, fb_h, cell_x, cell_y, ch, color, false, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cell_char(
+        &mut self,
+        fb_w: usize,
+        fb_h: usize,
+        cell_x: usize,
+        cell_y: usize,
+        ch: char,
+        color: [u8; 3],
+        bold: bool,
+        italic: bool,
+    ) {
         if draw_geometric_glyph(
             &mut self.fb_pixels,
             fb_w,
@@ -1473,16 +1904,27 @@ impl Renderer {
                 if dy < 0 || dy >= fb_h as isize {
                     continue;
                 }
+                let shear = if italic {
+                    ((metrics.height.saturating_sub(row)) as isize) / 5
+                } else {
+                    0
+                };
                 for col in 0..metrics.width {
-                    let dx = gx + col as isize;
-                    if dx < 0 || dx >= fb_w as isize {
-                        continue;
-                    }
                     let cov = bitmap[row * metrics.width + col];
                     if cov == 0 {
                         continue;
                     }
-                    blend_pixel(&mut self.fb_pixels, fb_w, dx as usize, dy as usize, color, cov);
+                    let dx = gx + col as isize + shear;
+                    if dx >= 0 && dx < fb_w as isize {
+                        blend_pixel(&mut self.fb_pixels, fb_w, dx as usize, dy as usize, color, cov);
+                    }
+                    if bold {
+                        let dx2 = dx + 1;
+                        if dx2 >= 0 && dx2 < fb_w as isize {
+                            let bold_cov = ((cov as u16) * 3 / 4) as u8;
+                            blend_pixel(&mut self.fb_pixels, fb_w, dx2 as usize, dy as usize, color, bold_cov);
+                        }
+                    }
                 }
             }
             return;

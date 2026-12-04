@@ -51,10 +51,17 @@ impl TextSelection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardEntry {
+    pub text: String,
+    pub pinned: bool,
+}
+
 pub struct ClipboardManager {
-    entries: Vec<String>,
+    entries: Vec<ClipboardEntry>,
     open: bool,
     selected: usize,
+    filter: String,
 }
 
 impl ClipboardManager {
@@ -63,6 +70,7 @@ impl ClipboardManager {
             entries: Vec::new(),
             open: false,
             selected: 0,
+            filter: String::new(),
         }
     }
 
@@ -70,8 +78,30 @@ impl ClipboardManager {
         self.open
     }
 
-    pub fn entries(&self) -> &[String] {
+    pub fn entries(&self) -> &[ClipboardEntry] {
         &self.entries
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let needle = self.filter.trim().to_lowercase();
+        let mut pinned = Vec::new();
+        let mut normal = Vec::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !needle.is_empty() && !entry.text.to_lowercase().contains(&needle) {
+                continue;
+            }
+            if entry.pinned {
+                pinned.push(idx);
+            } else {
+                normal.push(idx);
+            }
+        }
+        pinned.extend(normal);
+        pinned
     }
 
     pub fn selected(&self) -> usize {
@@ -82,32 +112,62 @@ impl ClipboardManager {
         if text.is_empty() {
             return;
         }
-        self.entries.retain(|existing| existing != &text);
-        self.entries.insert(0, text);
-        if self.entries.len() > MAX_HISTORY_ENTRIES {
-            self.entries.truncate(MAX_HISTORY_ENTRIES);
+        let was_pinned = self
+            .entries
+            .iter()
+            .find(|e| e.text == text)
+            .map(|e| e.pinned)
+            .unwrap_or(false);
+        self.entries.retain(|existing| existing.text != text);
+        self.entries.insert(
+            0,
+            ClipboardEntry {
+                text,
+                pinned: was_pinned,
+            },
+        );
+        // Trim unpinned entries first so pinned snippets never expire
+        while self.entries.len() > MAX_HISTORY_ENTRIES {
+            if let Some(pos) = self.entries.iter().rposition(|e| !e.pinned) {
+                self.entries.remove(pos);
+            } else {
+                self.entries.pop();
+            }
         }
-        if self.selected >= self.entries.len() {
-            self.selected = 0;
-        }
+        self.clamp_selection();
     }
 
     pub fn copy(&mut self, text: String) {
         if text.is_empty() {
             return;
         }
-        let _ = write_system_clipboard(&text);
+        let _ = write_system_clipboard(&text, false);
         self.record(text);
     }
 
+    pub fn copy_primary(&self, text: &str) {
+        if !text.is_empty() {
+            let _ = write_system_clipboard(text, true);
+        }
+    }
+
     pub fn paste(&mut self) -> Option<String> {
-        if let Some(sys) = read_system_clipboard() {
+        if let Some(sys) = read_system_clipboard(false) {
             if !sys.is_empty() {
                 self.record(sys.clone());
                 return Some(sys);
             }
         }
-        self.entries.first().cloned()
+        self.entries.first().map(|e| e.text.clone())
+    }
+
+    pub fn paste_primary(&mut self) -> Option<String> {
+        if let Some(primary) = read_system_clipboard(true) {
+            if !primary.is_empty() {
+                return Some(primary);
+            }
+        }
+        self.entries.first().map(|e| e.text.clone())
     }
 
     pub fn toggle_history(&mut self) {
@@ -119,25 +179,43 @@ impl ClipboardManager {
     }
 
     pub fn open_history(&mut self) {
-        if let Some(sys) = read_system_clipboard() {
+        if let Some(sys) = read_system_clipboard(false) {
             if !sys.is_empty() {
                 self.record(sys);
             }
         }
         self.open = true;
         self.selected = 0;
+        self.filter.clear();
     }
 
     pub fn close_history(&mut self) {
         self.open = false;
+        self.filter.clear();
+    }
+
+    pub fn push_filter_char(&mut self, ch: char) {
+        if self.filter.len() < 64 {
+            self.filter.push(ch);
+            self.selected = 0;
+        }
+    }
+
+    pub fn pop_filter_char(&mut self) -> bool {
+        let popped = self.filter.pop().is_some();
+        if popped {
+            self.selected = 0;
+        }
+        popped
     }
 
     pub fn move_selection(&mut self, delta: isize) {
-        if self.entries.is_empty() {
+        let count = self.filtered_indices().len();
+        if count == 0 {
             self.selected = 0;
             return;
         }
-        let max_idx = self.entries.len() - 1;
+        let max_idx = count - 1;
         if delta < 0 {
             self.selected = self.selected.saturating_sub(delta.unsigned_abs());
         } else {
@@ -146,40 +224,73 @@ impl ClipboardManager {
     }
 
     pub fn confirm_selection(&mut self) -> Option<String> {
-        self.select_index(self.selected)
+        self.select_visible_index(self.selected)
     }
 
-    pub fn select_index(&mut self, idx: usize) -> Option<String> {
-        let chosen = self.entries.get(idx)?.clone();
+    pub fn select_visible_index(&mut self, visible_idx: usize) -> Option<String> {
+        let indices = self.filtered_indices();
+        let raw_idx = *indices.get(visible_idx)?;
+        let chosen = self.entries.get(raw_idx)?.text.clone();
         self.open = false;
-        let _ = write_system_clipboard(&chosen);
+        self.filter.clear();
+        let _ = write_system_clipboard(&chosen, false);
         self.record(chosen.clone());
         Some(chosen)
     }
 
-    pub fn delete_selected(&mut self) {
-        if self.selected < self.entries.len() {
-            self.entries.remove(self.selected);
-            if self.selected >= self.entries.len() && !self.entries.is_empty() {
-                self.selected = self.entries.len() - 1;
+    pub fn toggle_pin_selected(&mut self) {
+        let indices = self.filtered_indices();
+        if let Some(&raw_idx) = indices.get(self.selected) {
+            if let Some(entry) = self.entries.get_mut(raw_idx) {
+                entry.pinned = !entry.pinned;
             }
+            self.clamp_selection();
+        }
+    }
+
+    pub fn delete_selected(&mut self) {
+        let indices = self.filtered_indices();
+        if let Some(&raw_idx) = indices.get(self.selected) {
+            if raw_idx < self.entries.len() {
+                self.entries.remove(raw_idx);
+                self.clamp_selection();
+            }
+        }
+    }
+
+    fn clamp_selection(&mut self) {
+        let count = self.filtered_indices().len();
+        if count == 0 {
+            self.selected = 0;
+        } else if self.selected >= count {
+            self.selected = count - 1;
         }
     }
 }
 
-fn write_system_clipboard(text: &str) -> bool {
-    let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        &[
+fn write_system_clipboard(text: &str, primary: bool) -> bool {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let candidates: &[(&str, &[&str])] = match (wayland, primary) {
+        (true, false) => &[
             ("wl-copy", &[]),
             ("xclip", &["-selection", "clipboard"]),
             ("xsel", &["--clipboard", "--input"]),
-        ]
-    } else {
-        &[
+        ],
+        (true, true) => &[
+            ("wl-copy", &["--primary"]),
+            ("xclip", &["-selection", "primary"]),
+            ("xsel", &["--primary", "--input"]),
+        ],
+        (false, false) => &[
             ("xclip", &["-selection", "clipboard"]),
             ("xsel", &["--clipboard", "--input"]),
             ("wl-copy", &[]),
-        ]
+        ],
+        (false, true) => &[
+            ("xclip", &["-selection", "primary"]),
+            ("xsel", &["--primary", "--input"]),
+            ("wl-copy", &["--primary"]),
+        ],
     };
 
     for (cmd, args) in candidates {
@@ -202,19 +313,29 @@ fn write_system_clipboard(text: &str) -> bool {
     false
 }
 
-fn read_system_clipboard() -> Option<String> {
-    let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        &[
+fn read_system_clipboard(primary: bool) -> Option<String> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let candidates: &[(&str, &[&str])] = match (wayland, primary) {
+        (true, false) => &[
             ("wl-paste", &["--no-newline"]),
             ("xclip", &["-selection", "clipboard", "-o"]),
             ("xsel", &["--clipboard", "--output"]),
-        ]
-    } else {
-        &[
+        ],
+        (true, true) => &[
+            ("wl-paste", &["--primary", "--no-newline"]),
+            ("xclip", &["-selection", "primary", "-o"]),
+            ("xsel", &["--primary", "--output"]),
+        ],
+        (false, false) => &[
             ("xclip", &["-selection", "clipboard", "-o"]),
             ("xsel", &["--clipboard", "--output"]),
             ("wl-paste", &["--no-newline"]),
-        ]
+        ],
+        (false, true) => &[
+            ("xclip", &["-selection", "primary", "-o"]),
+            ("xsel", &["--primary", "--output"]),
+            ("wl-paste", &["--primary", "--no-newline"]),
+        ],
     };
 
     for (cmd, args) in candidates {
@@ -246,16 +367,27 @@ mod clipboard_tests {
     }
 
     #[test]
-    fn history_deduplicates_and_selects() {
+    fn history_filters_pins_and_selects() {
         let mut mgr = ClipboardManager::new();
-        mgr.record("first".to_string());
-        mgr.record("second".to_string());
-        mgr.record("first".to_string());
-        assert_eq!(mgr.entries(), &["first".to_string(), "second".to_string()]);
+        mgr.record("cargo build --release".to_string());
+        mgr.record("git status".to_string());
+        mgr.record("cargo build --release".to_string());
+        assert_eq!(mgr.entries().len(), 2);
+        assert_eq!(mgr.entries()[0].text, "cargo build --release");
+
+        // Pin second item ("git status") -> floats to top of filtered view
         mgr.move_selection(1);
-        assert_eq!(mgr.selected(), 1);
+        mgr.toggle_pin_selected();
+        let vis = mgr.filtered_indices();
+        assert_eq!(mgr.entries()[vis[0]].text, "git status");
+        assert!(mgr.entries()[vis[0]].pinned);
+
+        // Filter narrows to "cargo"
+        for ch in "cargo".chars() {
+            mgr.push_filter_char(ch);
+        }
+        assert_eq!(mgr.filtered_indices().len(), 1);
         let picked = mgr.confirm_selection();
-        assert_eq!(picked.as_deref(), Some("second"));
-        assert_eq!(mgr.entries()[0], "second");
+        assert_eq!(picked.as_deref(), Some("cargo build --release"));
     }
 }

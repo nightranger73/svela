@@ -2,10 +2,26 @@ use crate::clipboard::GridPoint;
 use crate::config::ThemePalette;
 use crate::kitty::{KittyActionOutcome, KittyDirectStore};
 use crate::sv_panel::PreviewCommand;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::Engine as _;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const MAX_SCROLLBACK_LINES: usize = 5000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Underline,
+    Bar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickedTarget {
+    Url(String),
+    FilePath { path: PathBuf, line: Option<usize> },
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Cell {
@@ -13,6 +29,11 @@ pub struct Cell {
     pub fg: [u8; 3],
     pub bg: Option<[u8; 3]>,
     pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub dim: bool,
+    pub strikethrough: bool,
+    pub hyperlink_id: Option<u32>,
     pub continuation: bool,
 }
 
@@ -23,6 +44,11 @@ impl Cell {
             fg,
             bg: None,
             bold: false,
+            italic: false,
+            underline: false,
+            dim: false,
+            strikethrough: false,
+            hyperlink_id: None,
             continuation: false,
         }
     }
@@ -33,6 +59,8 @@ pub struct FeedOutcome {
     pub sv_commands: Vec<PreviewCommand>,
     pub window_title: Option<String>,
     pub pty_replies: Vec<Vec<u8>>,
+    pub osc52_copies: Vec<String>,
+    pub command_finished: Option<(i32, Duration)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +87,19 @@ struct SavedScreen {
     origin_mode: bool,
 }
 
+struct SavedCursorState {
+    x: usize,
+    y: usize,
+    fg: [u8; 3],
+    bg: Option<[u8; 3]>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    dim: bool,
+    strikethrough: bool,
+    inverse: bool,
+}
+
 pub struct TerminalGrid {
     pub cols: usize,
     pub rows: usize,
@@ -72,16 +113,30 @@ pub struct TerminalGrid {
     pub cursor_x: usize,
     pub cursor_y: usize,
     pub cursor_visible: bool,
+    pub cursor_shape: CursorShape,
     pub bracketed_paste: bool,
     pub app_cursor_keys: bool,
+    pub mouse_mode: u16,
+    pub mouse_sgr: bool,
+    pub cwd: Option<PathBuf>,
     pending_wrap: bool,
-    saved_cursor: (usize, usize, [u8; 3], Option<[u8; 3]>, bool, bool),
+    saved_cursor: SavedCursorState,
     last_char: char,
     palette: ThemePalette,
     cur_fg: [u8; 3],
     cur_bg: Option<[u8; 3]>,
     cur_bold: bool,
+    cur_italic: bool,
+    cur_underline: bool,
+    cur_dim: bool,
+    cur_strikethrough: bool,
     cur_inverse: bool,
+    hyperlinks: Vec<String>,
+    cur_hyperlink: Option<u32>,
+    prompt_rows: Vec<usize>,
+    cmd_output_start: Option<usize>,
+    last_output_range: Option<(usize, usize)>,
+    cmd_started_at: Option<Instant>,
     state: ParserState,
     buf: Vec<u8>,
     utf8_buf: Vec<u8>,
@@ -104,19 +159,57 @@ impl TerminalGrid {
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: true,
+            cursor_shape: CursorShape::Block,
             bracketed_paste: false,
             app_cursor_keys: false,
+            mouse_mode: 0,
+            mouse_sgr: false,
+            cwd: None,
             pending_wrap: false,
-            saved_cursor: (0, 0, palette.fg, None, false, false),
+            saved_cursor: SavedCursorState {
+                x: 0,
+                y: 0,
+                fg: palette.fg,
+                bg: None,
+                bold: false,
+                italic: false,
+                underline: false,
+                dim: false,
+                strikethrough: false,
+                inverse: false,
+            },
             last_char: ' ',
             palette,
             cur_fg: palette.fg,
             cur_bg: None,
             cur_bold: false,
+            cur_italic: false,
+            cur_underline: false,
+            cur_dim: false,
+            cur_strikethrough: false,
             cur_inverse: false,
+            hyperlinks: Vec::new(),
+            cur_hyperlink: None,
+            prompt_rows: Vec::new(),
+            cmd_output_start: None,
+            last_output_range: None,
+            cmd_started_at: None,
             state: ParserState::Ground,
             buf: Vec::with_capacity(256),
             utf8_buf: Vec::with_capacity(4),
+        }
+    }
+
+    pub fn set_palette(&mut self, palette: ThemePalette) {
+        let old_fg = self.palette.fg;
+        self.palette = palette;
+        if self.cur_fg == old_fg {
+            self.cur_fg = palette.fg;
+        }
+        for cell in &mut self.cells {
+            if cell.fg == old_fg {
+                cell.fg = palette.fg;
+            }
         }
     }
 
@@ -131,6 +224,11 @@ impl TerminalGrid {
             fg: self.palette.fg,
             bg,
             bold: false,
+            italic: false,
+            underline: false,
+            dim: false,
+            strikethrough: false,
+            hyperlink_id: None,
             continuation: false,
         }
     }
@@ -176,6 +274,78 @@ impl TerminalGrid {
         self.scroll_offset = 0;
     }
 
+    pub fn scroll_to_abs_row(&mut self, abs_row: usize) {
+        if self.in_alt_screen() {
+            return;
+        }
+        let hist_len = self.scrollback.len();
+        let target_top = abs_row.saturating_sub(self.rows / 3);
+        if target_top >= hist_len {
+            self.scroll_offset = 0;
+        } else {
+            self.scroll_offset = (hist_len - target_top).min(hist_len);
+        }
+    }
+
+    pub fn jump_prompt(&mut self, dir: isize) -> bool {
+        if self.in_alt_screen() || self.prompt_rows.is_empty() {
+            return false;
+        }
+        let cur_top = self.visible_to_abs_row(0);
+        if dir < 0 {
+            if let Some(&prev) = self.prompt_rows.iter().rev().find(|&&r| r < cur_top) {
+                let hist_len = self.scrollback.len();
+                self.scroll_offset = hist_len.saturating_sub(prev).min(hist_len);
+                return true;
+            }
+        } else if dir > 0 {
+            if let Some(&next) = self.prompt_rows.iter().find(|&&r| r > cur_top) {
+                let hist_len = self.scrollback.len();
+                self.scroll_offset = hist_len.saturating_sub(next).min(hist_len);
+                return true;
+            } else if self.scroll_offset > 0 {
+                self.scroll_offset = 0;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn last_command_output(&self) -> Option<String> {
+        if let Some((start, end)) = self.last_output_range {
+            if start <= end {
+                let text = self.extract_selection(
+                    GridPoint { row: start, col: 0 },
+                    GridPoint {
+                        row: end,
+                        col: self.cols.saturating_sub(1),
+                    },
+                );
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        // Fallback when shell has not emitted OSC 133 hooks: grab recent non-empty buffer
+        let total = self.total_abs_rows();
+        let end = total.saturating_sub(1);
+        let start = end.saturating_sub(80);
+        let text = self.extract_selection(
+            GridPoint { row: start, col: 0 },
+            GridPoint {
+                row: end,
+                col: self.cols.saturating_sub(1),
+            },
+        );
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
     pub fn visible_to_abs_row(&self, vis_row: usize) -> usize {
         if self.in_alt_screen() {
             return vis_row;
@@ -185,14 +355,186 @@ impl TerminalGrid {
         hist_len + vis_row - offset
     }
 
-    pub fn extract_selection(&self, start: GridPoint, end: GridPoint) -> String {
-        let mut out_lines: Vec<String> = Vec::new();
+    fn current_abs_row(&self) -> usize {
+        if self.in_alt_screen() {
+            self.cursor_y
+        } else {
+            self.scrollback.len() + self.cursor_y
+        }
+    }
+
+    fn total_abs_rows(&self) -> usize {
+        if self.in_alt_screen() {
+            self.rows
+        } else {
+            self.scrollback.len() + self.rows
+        }
+    }
+
+    fn abs_cell(&self, abs_row: usize, col: usize) -> Option<Cell> {
         let hist_len = if self.in_alt_screen() {
             0
         } else {
             self.scrollback.len()
         };
+        if !self.in_alt_screen() && abs_row < hist_len {
+            self.scrollback.get(abs_row).and_then(|r| r.get(col).copied())
+        } else {
+            let grid_r = abs_row.saturating_sub(hist_len);
+            if grid_r < self.rows && col < self.cols {
+                self.cells.get(grid_r * self.cols + col).copied()
+            } else {
+                None
+            }
+        }
+    }
 
+    fn abs_row_chars(&self, abs_row: usize) -> Vec<char> {
+        let mut chars = Vec::with_capacity(self.cols);
+        for col in 0..self.cols {
+            let ch = self
+                .abs_cell(abs_row, col)
+                .map(|c| if c.ch == '\0' { ' ' } else { c.ch })
+                .unwrap_or(' ');
+            chars.push(ch);
+        }
+        chars
+    }
+
+    pub fn word_bounds_at(&self, abs_row: usize, col: usize) -> (usize, usize) {
+        let chars = self.abs_row_chars(abs_row);
+        if chars.is_empty() {
+            return (0, 0);
+        }
+        let c = col.min(chars.len().saturating_sub(1));
+        let is_word = |ch: char| {
+            ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '%')
+        };
+        if !is_word(chars[c]) {
+            return (c, c);
+        }
+        let mut start = c;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = c;
+        while end + 1 < chars.len() && is_word(chars[end + 1]) {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    pub fn line_bounds_at(&self, abs_row: usize) -> (usize, usize) {
+        let chars = self.abs_row_chars(abs_row);
+        let mut end = chars.len().saturating_sub(1);
+        while end > 0 && chars[end] == ' ' {
+            end -= 1;
+        }
+        (0, end)
+    }
+
+    pub fn hyperlink_url(&self, id: u32) -> Option<&str> {
+        self.hyperlinks.get(id as usize).map(String::as_str)
+    }
+
+    pub fn url_or_path_at(&self, abs_row: usize, col: usize) -> Option<ClickedTarget> {
+        if let Some(cell) = self.abs_cell(abs_row, col) {
+            if let Some(id) = cell.hyperlink_id {
+                if let Some(uri) = self.hyperlink_url(id) {
+                    return Some(ClickedTarget::Url(uri.to_string()));
+                }
+            }
+        }
+        let chars = self.abs_row_chars(abs_row);
+        if col >= chars.len() || chars[col].is_whitespace() {
+            return None;
+        }
+        let is_delim = |ch: char| {
+            ch.is_whitespace()
+                || matches!(ch, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}')
+        };
+        if is_delim(chars[col]) {
+            return None;
+        }
+        let mut start = col;
+        while start > 0 && !is_delim(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = col;
+        while end + 1 < chars.len() && !is_delim(chars[end + 1]) {
+            end += 1;
+        }
+        let raw: String = chars[start..=end].iter().collect();
+        let trimmed = raw.trim_end_matches(['.', ',', ';', '!', '?']);
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Some(ClickedTarget::Url(trimmed.to_string()));
+        }
+
+        // Parse optional path:line or path:line:col
+        let (path_part, line) = parse_path_and_line(trimmed);
+        if path_part.is_empty() {
+            return None;
+        }
+        let expanded = if let Some(rest) = path_part.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(rest))
+                .unwrap_or_else(|| PathBuf::from(path_part))
+        } else {
+            PathBuf::from(path_part)
+        };
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else if let Some(cwd) = &self.cwd {
+            cwd.join(&expanded)
+        } else if let Ok(cur) = std::env::current_dir() {
+            cur.join(&expanded)
+        } else {
+            expanded
+        };
+        if candidate.is_file() {
+            return Some(ClickedTarget::FilePath {
+                path: candidate,
+                line,
+            });
+        }
+        None
+    }
+
+    /// Case-insensitive scrollback + live screen search. Returns (abs_row, col_start, col_end_inclusive).
+    pub fn search_matches(&self, query: &str) -> Vec<(usize, usize, usize)> {
+        let q: Vec<char> = query.to_lowercase().chars().collect();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut results = Vec::new();
+        let total = self.total_abs_rows();
+        for abs_row in 0..total {
+            let row_chars: Vec<char> = self
+                .abs_row_chars(abs_row)
+                .into_iter()
+                .map(|c| c.to_lowercase().next().unwrap_or(c))
+                .collect();
+            if row_chars.len() < q.len() {
+                continue;
+            }
+            let mut c = 0;
+            while c + q.len() <= row_chars.len() {
+                if row_chars[c..c + q.len()] == q[..] {
+                    results.push((abs_row, c, c + q.len() - 1));
+                    c += q.len();
+                    if results.len() >= 1000 {
+                        return results;
+                    }
+                } else {
+                    c += 1;
+                }
+            }
+        }
+        results
+    }
+
+    pub fn extract_selection(&self, start: GridPoint, end: GridPoint) -> String {
+        let mut out_lines: Vec<String> = Vec::new();
         for abs_row in start.row..=end.row {
             let c_start = if abs_row == start.row { start.col } else { 0 };
             let c_end = if abs_row == end.row {
@@ -206,15 +548,7 @@ impl TerminalGrid {
             }
             let mut line = String::new();
             for col in c_start..=c_end {
-                let cell = if !self.in_alt_screen() && abs_row < hist_len {
-                    self.scrollback
-                        .get(abs_row)
-                        .and_then(|r| r.get(col).copied())
-                } else {
-                    let grid_r = abs_row.saturating_sub(hist_len);
-                    self.cells.get(grid_r * self.cols + col).copied()
-                };
-                if let Some(c) = cell {
+                if let Some(c) = self.abs_cell(abs_row, col) {
                     if !c.continuation {
                         line.push(if c.ch == '\0' { ' ' } else { c.ch });
                     }
@@ -452,6 +786,10 @@ impl TerminalGrid {
                     self.origin_mode = false;
                     self.app_cursor_keys = false;
                     self.bracketed_paste = false;
+                    self.mouse_mode = 0;
+                    self.mouse_sgr = false;
+                    self.cursor_shape = CursorShape::Block;
+                    self.cur_hyperlink = None;
                     self.reset_style();
                     self.clear_all(kitty);
                     self.cursor_x = 0;
@@ -483,7 +821,8 @@ impl TerminalGrid {
                 }
                 0x1b => self.state = ParserState::OscEsc,
                 _ => {
-                    if self.buf.len() < 4096 {
+                    // Allow up to 128 KB so OSC 52 clipboard payloads fit cleanly
+                    if self.buf.len() < 131_072 {
                         self.buf.push(b);
                     }
                 }
@@ -536,7 +875,6 @@ impl TerminalGrid {
                         } = res.action
                         {
                             if move_cursor && rows_occupied > 0 {
-                                // Kitty spec: advance cursor to the cell right after the bottom-right corner
                                 for _ in 0..rows_occupied.saturating_sub(1) {
                                     self.line_feed(kitty);
                                 }
@@ -560,24 +898,31 @@ impl TerminalGrid {
     }
 
     fn save_cursor(&mut self) {
-        self.saved_cursor = (
-            self.cursor_x,
-            self.cursor_y,
-            self.cur_fg,
-            self.cur_bg,
-            self.cur_bold,
-            self.cur_inverse,
-        );
+        self.saved_cursor = SavedCursorState {
+            x: self.cursor_x,
+            y: self.cursor_y,
+            fg: self.cur_fg,
+            bg: self.cur_bg,
+            bold: self.cur_bold,
+            italic: self.cur_italic,
+            underline: self.cur_underline,
+            dim: self.cur_dim,
+            strikethrough: self.cur_strikethrough,
+            inverse: self.cur_inverse,
+        };
     }
 
     fn restore_cursor(&mut self) {
-        let (x, y, fg, bg, bold, inv) = self.saved_cursor;
-        self.cursor_x = x.min(self.cols.saturating_sub(1));
-        self.cursor_y = y.min(self.rows.saturating_sub(1));
-        self.cur_fg = fg;
-        self.cur_bg = bg;
-        self.cur_bold = bold;
-        self.cur_inverse = inv;
+        self.cursor_x = self.saved_cursor.x.min(self.cols.saturating_sub(1));
+        self.cursor_y = self.saved_cursor.y.min(self.rows.saturating_sub(1));
+        self.cur_fg = self.saved_cursor.fg;
+        self.cur_bg = self.saved_cursor.bg;
+        self.cur_bold = self.saved_cursor.bold;
+        self.cur_italic = self.saved_cursor.italic;
+        self.cur_underline = self.saved_cursor.underline;
+        self.cur_dim = self.saved_cursor.dim;
+        self.cur_strikethrough = self.saved_cursor.strikethrough;
+        self.cur_inverse = self.saved_cursor.inverse;
         self.pending_wrap = false;
     }
 
@@ -611,6 +956,11 @@ impl TerminalGrid {
                 fg,
                 bg,
                 bold: self.cur_bold,
+                italic: self.cur_italic,
+                underline: self.cur_underline,
+                dim: self.cur_dim,
+                strikethrough: self.cur_strikethrough,
+                hyperlink_id: self.cur_hyperlink,
                 continuation: false,
             };
         }
@@ -620,6 +970,11 @@ impl TerminalGrid {
                 fg,
                 bg,
                 bold: self.cur_bold,
+                italic: self.cur_italic,
+                underline: self.cur_underline,
+                dim: self.cur_dim,
+                strikethrough: self.cur_strikethrough,
+                hyperlink_id: self.cur_hyperlink,
                 continuation: true,
             };
         }
@@ -666,6 +1021,7 @@ impl TerminalGrid {
 
         let is_full_primary = !self.in_alt_screen() && top == 0 && bottom + 1 == self.rows;
         if is_full_primary {
+            let mut evicted = 0usize;
             for r in 0..n {
                 let row_start = r * self.cols;
                 let row_end = (row_start + self.cols).min(self.cells.len());
@@ -673,7 +1029,25 @@ impl TerminalGrid {
                     .push_back(self.cells[row_start..row_end].to_vec());
                 if self.scrollback.len() > MAX_SCROLLBACK_LINES {
                     self.scrollback.pop_front();
+                    evicted += 1;
                 }
+            }
+            if evicted > 0 {
+                self.prompt_rows.retain_mut(|r| {
+                    if *r >= evicted {
+                        *r -= evicted;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.cmd_output_start = self
+                    .cmd_output_start
+                    .and_then(|s| s.checked_sub(evicted));
+                self.last_output_range = self.last_output_range.and_then(|(s, e)| {
+                    let ns = s.saturating_sub(evicted);
+                    e.checked_sub(evicted).map(|ne| (ns, ne))
+                });
             }
             if self.scroll_offset > 0 {
                 self.scroll_offset = (self.scroll_offset + n).min(self.scrollback.len());
@@ -728,16 +1102,131 @@ impl TerminalGrid {
     }
 
     fn handle_osc(&mut self, seq: &str, outcome: &mut FeedOutcome) {
+        // Svela native side-preview commands (OSC 777;sv;...)
         if let Some(rest) = seq.strip_prefix("777;sv;") {
             if let Some(path) = rest.strip_prefix("open;") {
-                outcome
-                    .sv_commands
-                    .push(PreviewCommand::Open(PathBuf::from(path.trim())));
+                outcome.sv_commands.push(PreviewCommand::Open {
+                    path: PathBuf::from(path.trim()),
+                    line: None,
+                    watch: false,
+                });
+            } else if let Some(path) = rest.strip_prefix("watch;") {
+                outcome.sv_commands.push(PreviewCommand::Open {
+                    path: PathBuf::from(path.trim()),
+                    line: None,
+                    watch: true,
+                });
+            } else if let Some(after) = rest.strip_prefix("open-line;") {
+                if let Some((line_str, path)) = after.split_once(';') {
+                    let line = line_str.trim().parse::<usize>().ok().filter(|&n| n > 0);
+                    outcome.sv_commands.push(PreviewCommand::Open {
+                        path: PathBuf::from(path.trim()),
+                        line,
+                        watch: false,
+                    });
+                }
             } else if rest.trim() == "close" {
                 outcome.sv_commands.push(PreviewCommand::Close);
             }
             return;
         }
+
+        // OSC 52: Clipboard write (e.g. from tmux / neovim / remote SSH)
+        if let Some(rest) = seq.strip_prefix("52;") {
+            if let Some((_sel, b64)) = rest.split_once(';') {
+                let payload = b64.trim();
+                // Ignore "?" read queries for security (never leak local clipboard to remote PTY)
+                if !payload.is_empty() && payload != "?" {
+                    if let Some(bytes) = STANDARD
+                        .decode(payload)
+                        .or_else(|_| STANDARD_NO_PAD.decode(payload.trim_end_matches('=')))
+                        .ok()
+                    {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            if !text.is_empty() {
+                                outcome.osc52_copies.push(text);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // OSC 8: Hyperlinks (ESC ] 8 ; params ; uri ST)
+        if let Some(rest) = seq.strip_prefix("8;") {
+            if let Some((_params, uri)) = rest.split_once(';') {
+                let uri = uri.trim();
+                if uri.is_empty() {
+                    self.cur_hyperlink = None;
+                } else {
+                    if let Some(existing) = self.hyperlinks.iter().position(|u| u == uri) {
+                        self.cur_hyperlink = Some(existing as u32);
+                    } else {
+                        if self.hyperlinks.len() >= 1024 {
+                            self.hyperlinks.clear();
+                        }
+                        let id = self.hyperlinks.len() as u32;
+                        self.hyperlinks.push(uri.to_string());
+                        self.cur_hyperlink = Some(id);
+                    }
+                }
+            }
+            return;
+        }
+
+        // OSC 7: Current Working Directory tracking (file://hostname/path)
+        if let Some(rest) = seq.strip_prefix("7;") {
+            if let Some(after_scheme) = rest.trim().strip_prefix("file://") {
+                if let Some(slash_idx) = after_scheme.find('/') {
+                    let decoded = percent_decode(&after_scheme[slash_idx..]);
+                    let pb = PathBuf::from(decoded);
+                    if pb.is_dir() || pb.is_absolute() {
+                        self.cwd = Some(pb);
+                    }
+                }
+            }
+            return;
+        }
+
+        // OSC 133: FinalTerm / Shell Integration (A=prompt, C=command start, D=command finish)
+        if let Some(rest) = seq.strip_prefix("133;") {
+            let mut parts = rest.split(';');
+            let marker = parts.next().unwrap_or("");
+            match marker {
+                "A" => {
+                    let row = self.current_abs_row();
+                    if self.prompt_rows.last().copied() != Some(row) {
+                        self.prompt_rows.push(row);
+                        if self.prompt_rows.len() > 256 {
+                            self.prompt_rows.remove(0);
+                        }
+                    }
+                }
+                "C" => {
+                    self.cmd_output_start = Some(self.current_abs_row());
+                    self.cmd_started_at = Some(Instant::now());
+                }
+                "D" => {
+                    let exit_code = parts
+                        .next()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    let end_row = self.current_abs_row();
+                    if let Some(start_row) = self.cmd_output_start.take() {
+                        if start_row <= end_row {
+                            self.last_output_range = Some((start_row, end_row));
+                        }
+                    }
+                    if let Some(started) = self.cmd_started_at.take() {
+                        outcome.command_finished = Some((exit_code, started.elapsed()));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if let Some(title) = seq.strip_prefix("0;").or_else(|| seq.strip_prefix("2;")) {
             outcome.window_title = Some(title.to_string());
         }
@@ -752,6 +1241,20 @@ impl TerminalGrid {
         cell_h: usize,
         outcome: &mut FeedOutcome,
     ) {
+        // DECSCUSR: Set Cursor Style (CSI Ps SP q)
+        if action == 'q' && raw.ends_with(' ') {
+            let ps = raw
+                .trim_end_matches(' ')
+                .parse::<usize>()
+                .unwrap_or(0);
+            self.cursor_shape = match ps {
+                3 | 4 => CursorShape::Underline,
+                5 | 6 => CursorShape::Bar,
+                _ => CursorShape::Block,
+            };
+            return;
+        }
+
         let is_private = raw.starts_with('?');
         let is_secondary = raw.starts_with('>');
         let cleaned = raw.trim_start_matches(['?', '>', '!', '=']);
@@ -803,6 +1306,16 @@ impl TerminalGrid {
                                 self.leave_alt_screen(true);
                             }
                         }
+                        1000 | 1002 | 1003 => {
+                            if enable {
+                                self.mouse_mode = mode as u16;
+                            } else if self.mouse_mode == mode as u16 {
+                                self.mouse_mode = 0;
+                            }
+                        }
+                        1006 => {
+                            self.mouse_sgr = enable;
+                        }
                         2004 => {
                             self.bracketed_paste = enable;
                         }
@@ -816,7 +1329,7 @@ impl TerminalGrid {
         if is_secondary {
             match action {
                 'c' => outcome.pty_replies.push(b"\x1b[>1;10;0c".to_vec()),
-                'q' => outcome.pty_replies.push(b"\x1bP>|svela 0.1.0\x1b\\".to_vec()),
+                'q' => outcome.pty_replies.push(b"\x1bP>|svela 0.2.0\x1b\\".to_vec()),
                 _ => {}
             }
             return;
@@ -885,7 +1398,6 @@ impl TerminalGrid {
                 self.cursor_x = p1.saturating_sub(1).min(self.cols.saturating_sub(1));
             }
             'r' => {
-                // DECSTBM: Set Top and Bottom Margins (scroll region)
                 let top = if p0 == 0 { 0 } else { p0.saturating_sub(1) };
                 let bottom = if p1 == 0 {
                     self.rows.saturating_sub(1)
@@ -904,7 +1416,6 @@ impl TerminalGrid {
                 self.pending_wrap = false;
             }
             'L' => {
-                // IL: Insert Lines at cursor within active scroll region (used by nano on Enter)
                 self.pending_wrap = false;
                 if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom {
                     self.scroll_region_down(self.cursor_y, self.scroll_bottom, p0.max(1));
@@ -912,7 +1423,6 @@ impl TerminalGrid {
                 }
             }
             'M' => {
-                // DL: Delete Lines at cursor within active scroll region (used by nano on join/cut)
                 self.pending_wrap = false;
                 if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom {
                     self.scroll_region_up(self.cursor_y, self.scroll_bottom, p0.max(1), kitty);
@@ -920,12 +1430,10 @@ impl TerminalGrid {
                 }
             }
             'S' => {
-                // SU: Scroll Up inside active scroll region
                 self.pending_wrap = false;
                 self.scroll_region_up(self.scroll_top, self.scroll_bottom, p0.max(1), kitty);
             }
             'T' => {
-                // SD: Scroll Down inside active scroll region
                 self.pending_wrap = false;
                 self.scroll_region_down(self.scroll_top, self.scroll_bottom, p0.max(1));
             }
@@ -947,6 +1455,7 @@ impl TerminalGrid {
                         self.clear_all(kitty);
                         self.scrollback.clear();
                         self.scroll_offset = 0;
+                        self.prompt_rows.clear();
                     }
                     0 => {
                         let start = (self.cursor_y * self.cols + self.cursor_x).min(self.cells.len());
@@ -1062,6 +1571,7 @@ impl TerminalGrid {
                 let code = parts.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
                 let mode = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
                 match (code, mode) {
+                    (4, m) => self.cur_underline = m > 0,
                     (38, 5) => {
                         if let Some(idx) = parts.get(2).and_then(|s| s.parse::<u8>().ok()) {
                             self.cur_fg = self.ansi256(idx);
@@ -1073,7 +1583,6 @@ impl TerminalGrid {
                         }
                     }
                     (38, 2) | (48, 2) => {
-                        // ISO-8613-6: 38:2:colorspace:R:G:B or 38:2:R:G:B
                         let (r, g, b) = if parts.len() >= 6 {
                             (
                                 parts[3].parse::<u8>().unwrap_or(0),
@@ -1105,9 +1614,19 @@ impl TerminalGrid {
             match val {
                 0 => self.reset_style(),
                 1 => self.cur_bold = true,
-                22 => self.cur_bold = false,
+                2 => self.cur_dim = true,
+                3 => self.cur_italic = true,
+                4 => self.cur_underline = true,
                 7 => self.cur_inverse = true,
+                9 => self.cur_strikethrough = true,
+                22 => {
+                    self.cur_bold = false;
+                    self.cur_dim = false;
+                }
+                23 => self.cur_italic = false,
+                24 => self.cur_underline = false,
                 27 => self.cur_inverse = false,
+                29 => self.cur_strikethrough = false,
                 30..=37 => self.cur_fg = self.palette.ansi[val - 30],
                 39 => self.cur_fg = self.palette.fg,
                 40..=47 => self.cur_bg = Some(self.palette.ansi[val - 40]),
@@ -1150,6 +1669,10 @@ impl TerminalGrid {
         self.cur_fg = self.palette.fg;
         self.cur_bg = None;
         self.cur_bold = false;
+        self.cur_italic = false;
+        self.cur_underline = false;
+        self.cur_dim = false;
+        self.cur_strikethrough = false;
         self.cur_inverse = false;
     }
 
@@ -1167,6 +1690,43 @@ impl TerminalGrid {
         let b = (n % 6) * 51;
         [r, g, b]
     }
+}
+
+fn parse_path_and_line(token: &str) -> (&str, Option<usize>) {
+    let trimmed = token.trim_end_matches(':');
+    let parts: Vec<&str> = trimmed.rsplitn(3, ':').collect();
+    if parts.len() == 3 {
+        if let (Ok(_col), Ok(line)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+            return (parts[2], Some(line));
+        }
+    }
+    if parts.len() >= 2 {
+        if let Ok(line) = parts[0].parse::<usize>() {
+            let prefix_len = trimmed.len().saturating_sub(parts[0].len() + 1);
+            return (&trimmed[..prefix_len], Some(line));
+        }
+    }
+    (trimmed, None)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn char_display_width(ch: char) -> usize {
@@ -1204,7 +1764,7 @@ mod tests {
         let mut grid = TerminalGrid::new(40, 10, ThemePreset::TokyoNight.palette());
         let mut kitty = KittyDirectStore::default();
         let out = grid.feed(
-            b"\x1b[38:2::120:200:80mdev@linux\x1b[0m $ \x1b]777;sv;open;/tmp/a.rs\x07",
+            b"\x1b[38:2::120:200:80mdev@linux\x1b[0m $ \x1b]777;sv;open-line;42;/tmp/a.rs\x07",
             &mut kitty,
             9,
             20,
@@ -1214,6 +1774,40 @@ mod tests {
         assert_eq!(grid.cells[0].fg, [120, 200, 80]);
         assert_eq!(grid.cells[10].ch, '$');
         assert_eq!(out.sv_commands.len(), 1);
+        assert_eq!(
+            out.sv_commands[0],
+            PreviewCommand::Open {
+                path: PathBuf::from("/tmp/a.rs"),
+                line: Some(42),
+                watch: false,
+            }
+        );
+    }
+
+    #[test]
+    fn supports_sgr_styles_cursor_shapes_mouse_and_osc52_8_133() {
+        let mut grid = TerminalGrid::new(40, 6, ThemePreset::TokyoNight.palette());
+        let mut kitty = KittyDirectStore::default();
+        let out = grid.feed(
+            b"\x1b[3;4;2;9mA\x1b[0m\x1b[5 q\x1b[?1002;1006h\x1b]52;c;aGVsbG8=\x07\x1b]8;;https://example.com\x07Link\x1b]8;;\x07",
+            &mut kitty,
+            9,
+            19,
+            260,
+        );
+        assert!(grid.cells[0].italic);
+        assert!(grid.cells[0].underline);
+        assert!(grid.cells[0].dim);
+        assert!(grid.cells[0].strikethrough);
+        assert_eq!(grid.cursor_shape, CursorShape::Bar);
+        assert_eq!(grid.mouse_mode, 1002);
+        assert!(grid.mouse_sgr);
+        assert_eq!(out.osc52_copies, vec!["hello".to_string()]);
+        assert_eq!(
+            grid.url_or_path_at(0, 2),
+            Some(ClickedTarget::Url("https://example.com".to_string()))
+        );
+        assert_eq!(grid.search_matches("link").len(), 1);
     }
 
     #[test]
@@ -1251,7 +1845,6 @@ mod tests {
         let mut grid = TerminalGrid::new(20, 6, ThemePreset::TokyoNight.palette());
         let mut kitty = KittyDirectStore::default();
         grid.feed(b"shell>", &mut kitty, 9, 19, 260);
-        // Enter alt screen (?1049h), draw header on row 1, body on rows 2..5, footer on row 6
         grid.feed(
             b"\x1b[?1049h\x1b[1;1HHEADER\x1b[2;1HAAA\x1b[3;1HBBB\x1b[6;1HFOOTER",
             &mut kitty,
@@ -1259,20 +1852,17 @@ mod tests {
             19,
             260,
         );
-        // Set scroll region to rows 2..5 and insert 1 line at row 3 (simulating nano Enter)
         grid.feed(b"\x1b[2;5r\x1b[3;1H\x1b[1LNEW", &mut kitty, 9, 19, 260);
-        assert_eq!(grid.visible_cell(0, 0).ch, 'H'); // header untouched
-        assert_eq!(grid.visible_cell(1, 0).ch, 'A'); // row 2 untouched
-        assert_eq!(grid.visible_cell(2, 0).ch, 'N'); // row 3 has newly inserted line
-        assert_eq!(grid.visible_cell(3, 0).ch, 'B'); // BBB shifted down to row 4
-        assert_eq!(grid.visible_cell(5, 0).ch, 'F'); // footer untouched
+        assert_eq!(grid.visible_cell(0, 0).ch, 'H');
+        assert_eq!(grid.visible_cell(1, 0).ch, 'A');
+        assert_eq!(grid.visible_cell(2, 0).ch, 'N');
+        assert_eq!(grid.visible_cell(3, 0).ch, 'B');
+        assert_eq!(grid.visible_cell(5, 0).ch, 'F');
 
-        // Delete line at row 3 (CSI 1M) brings BBB back to row 3
         grid.feed(b"\x1b[3;1H\x1b[1M", &mut kitty, 9, 19, 260);
         assert_eq!(grid.visible_cell(2, 0).ch, 'B');
         assert_eq!(grid.visible_cell(5, 0).ch, 'F');
 
-        // Leave alt screen (?1049l) restores primary shell screen
         grid.feed(b"\x1b[?1049l", &mut kitty, 9, 19, 260);
         assert_eq!(grid.visible_cell(0, 0).ch, 's');
     }

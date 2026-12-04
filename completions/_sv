@@ -4,7 +4,8 @@
 
 _sv() {
   _arguments -s -S \
-    '(-c --close)'{-c,--close}'[Close the sv side preview panel]' \
+    '(-w --watch -c --close)'{-w,--watch}'[Auto-reload preview when the file changes on disk]' \
+    '(-c --close -w --watch)'{-c,--close}'[Close the sv side preview panel]' \
     '(-h --help)'{-h,--help}'[Show sv usage help]' \
     '1:file to preview:_files'
 }

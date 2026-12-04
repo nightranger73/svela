@@ -1,12 +1,22 @@
 #!/usr/bin/env sh
 # Svela Side Preview helper (sv)
-# Usage: sv <filename>  |  sv --close  |  sv --help
+# Usage: sv [-w|--watch] <filename[:line[:col]]>  |  cmd | sv  |  sv --close  |  sv --help
 
 set -eu
 
+# Piped stdin mode: cmd | sv
+if [ "$#" -eq 0 ] && [ ! -t 0 ]; then
+  TMP_FILE="${TMPDIR:-/tmp}/svela-pipe-$$.txt"
+  cat > "$TMP_FILE"
+  printf '\033]777;sv;open;%s\007' "$TMP_FILE"
+  exit 0
+fi
+
 if [ "$#" -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
-  printf "Usage: sv <filename>\n"
-  printf "       sv -c | --close   Close the side preview panel\n"
+  printf "Usage: sv [-w|--watch] <filename[:line]>\n"
+  printf "       <cmd> | sv              Preview piped stdout in the side panel\n"
+  printf "       sv -w | --watch <file>  Auto-reload preview when file changes\n"
+  printf "       sv -c | --close         Close the side preview panel\n"
   [ "$#" -lt 1 ] && exit 1
   exit 0
 fi
@@ -16,15 +26,63 @@ if [ "$1" = "--close" ] || [ "$1" = "-c" ]; then
   exit 0
 fi
 
+WATCH=0
+if [ "$1" = "-w" ] || [ "$1" = "--watch" ]; then
+  WATCH=1
+  shift
+fi
+
+if [ "$#" -lt 1 ]; then
+  printf "sv: missing file operand\n" >&2
+  exit 1
+fi
+
 if [ "$1" = "--" ] && [ "$#" -ge 2 ]; then
   shift
 fi
 
 TARGET="$1"
+LINE=""
+
+# Support file:line and file:line:col syntax when TARGET does not exist literally
+if [ ! -e "$TARGET" ]; then
+  case "$TARGET" in
+    *:[0-9]*:[0-9]*)
+      CAND="${TARGET%:*:*}"
+      REST="${TARGET#"$CAND":}"
+      LNUM="${REST%%:*}"
+      case "$LNUM" in
+        ''|*[!0-9]*) LNUM="" ;;
+      esac
+      if [ -n "$LNUM" ] && [ -e "$CAND" ]; then
+        TARGET="$CAND"
+        LINE="$LNUM"
+      fi
+      ;;
+    *:[0-9]*)
+      CAND="${TARGET%:*}"
+      LNUM="${TARGET##*:}"
+      case "$LNUM" in
+        ''|*[!0-9]*) LNUM="" ;;
+      esac
+      if [ -n "$LNUM" ] && [ -e "$CAND" ]; then
+        TARGET="$CAND"
+        LINE="$LNUM"
+      fi
+      ;;
+  esac
+fi
+
 if [ ! -e "$TARGET" ]; then
   printf "sv: '%s': file not found\n" "$TARGET" >&2
   exit 1
 fi
 
 ABS_PATH="$(realpath "$TARGET" 2>/dev/null || readlink -f "$TARGET")"
-printf '\033]777;sv;open;%s\007' "$ABS_PATH"
+if [ "$WATCH" -eq 1 ]; then
+  printf '\033]777;sv;watch;%s\007' "$ABS_PATH"
+elif [ -n "$LINE" ]; then
+  printf '\033]777;sv;open-line;%s;%s\007' "$LINE" "$ABS_PATH"
+else
+  printf '\033]777;sv;open;%s\007' "$ABS_PATH"
+fi

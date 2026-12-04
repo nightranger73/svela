@@ -5,7 +5,7 @@ _sv_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
 
   if [[ "$cur" == -* ]]; then
-    COMPREPLY=( $(compgen -W "-c --close -h --help" -- "$cur") )
+    COMPREPLY=( $(compgen -W "-w --watch -c --close -h --help" -- "$cur") )
     return 0
   fi
 
