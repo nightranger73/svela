@@ -1,0 +1,344 @@
+name: Release Packages (Debian, Fedora, openSUSE)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0 — defaults to Cargo.toml version)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-debian:
+    name: Build Debian (.deb)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+    steps:
+      - name: Install Debian build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            curl ca-certificates git build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig1-dev dpkg-dev
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary
+        run: cargo build --release --all-features
+
+      - name: Package .deb
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            RAW_TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            RAW_TAG="$GITHUB_REF_NAME"
+          else
+            RAW_TAG="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          VERSION="$(printf '%s' "${RAW_TAG#v}" | tr '-' '~')"
+          ARCH="$(dpkg --print-architecture)"
+          STAGE="pkg-deb"
+
+          rm -rf "$STAGE" dist
+          mkdir -p "$STAGE/DEBIAN" dist
+
+          install -Dm755 target/release/svela "$STAGE/usr/bin/svela"
+          install -Dm755 scripts/sv "$STAGE/usr/bin/sv"
+          install -Dm644 completions/sv.bash "$STAGE/usr/share/bash-completion/completions/sv"
+          install -Dm644 completions/_sv "$STAGE/usr/share/zsh/site-functions/_sv"
+          install -Dm644 completions/sv.fish "$STAGE/usr/share/fish/vendor_completions.d/sv.fish"
+          install -Dm644 assets/svela.desktop "$STAGE/usr/share/applications/svela.desktop"
+          install -Dm644 assets/svela.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/svela.svg"
+          install -Dm644 config/svela.toml "$STAGE/usr/share/doc/svela/config.toml.example"
+          install -Dm644 README.md "$STAGE/usr/share/doc/svela/README.md"
+          install -Dm644 LICENSE "$STAGE/usr/share/doc/svela/copyright"
+
+          cat > "$STAGE/DEBIAN/control" <<EOF
+          Package: svela
+          Version: ${VERSION}
+          Section: x11
+          Priority: optional
+          Architecture: ${ARCH}
+          Maintainer: NightRanger73 <nightranger7@gmail.com>
+          Depends: libc6, libgcc-s1, fontconfig, libxkbcommon0, libwayland-client0, libvulkan1, hicolor-icon-theme
+          Recommends: wl-clipboard | xclip, ffmpeg
+          Homepage: https://github.com/nightranger73/svela
+          Description: Minimal GPU-accelerated Linux terminal in Rust
+           Minimal Wayland/X11 terminal emulator written in Rust with kitty-direct
+           inline graphics, a resizable sv side preview panel (text, Markdown,
+           images, video), and built-in clipboard history.
+          EOF
+
+          dpkg-deb --build --root-owner-group "$STAGE" "dist/svela_${VERSION}_debian_${ARCH}.deb"
+
+      - name: Upload Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: svela-debian
+          path: dist/*.deb
+
+  build-fedora:
+    name: Build Fedora (.rpm)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:41
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y \
+            curl ca-certificates git findutils gcc gcc-c++ make pkgconf-pkg-config \
+            libxkbcommon-devel wayland-devel vulkan-loader-devel fontconfig-devel rpm-build
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary
+        run: cargo build --release --all-features
+
+      - name: Package Fedora .rpm
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            RAW_TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            RAW_TAG="$GITHUB_REF_NAME"
+          else
+            RAW_TAG="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          VERSION="$(printf '%s' "${RAW_TAG#v}" | tr '-' '~')"
+          RPM_ARCH="$(uname -m)"
+          TOPDIR="$PWD/rpmbuild"
+
+          rm -rf "$TOPDIR" dist
+          mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} dist
+
+          cat > "$TOPDIR/SPECS/svela.spec" <<EOF
+          %global debug_package %{nil}
+          %global _build_id_links none
+
+          Name:           svela
+          Version:        ${VERSION}
+          Release:        1%{?dist}
+          Summary:        Minimal GPU-accelerated Linux terminal in Rust
+          License:        MIT
+          URL:            https://github.com/nightranger73/svela
+          Requires:       fontconfig
+          Requires:       libxkbcommon
+          Requires:       wayland-libs-client
+          Requires:       vulkan-loader
+          Requires:       hicolor-icon-theme
+          Recommends:     wl-clipboard
+          Recommends:     xclip
+          Recommends:     ffmpeg-free
+
+          %description
+          Minimal Wayland/X11 terminal emulator written in Rust with kitty-direct
+          inline graphics, a resizable sv side preview panel (text, Markdown,
+          images, video), and built-in clipboard history.
+
+          %install
+          install -Dm755 %{_srcdir}/target/release/svela %{buildroot}%{_bindir}/svela
+          install -Dm755 %{_srcdir}/scripts/sv %{buildroot}%{_bindir}/sv
+          install -Dm644 %{_srcdir}/completions/sv.bash %{buildroot}%{_datadir}/bash-completion/completions/sv
+          install -Dm644 %{_srcdir}/completions/_sv %{buildroot}%{_datadir}/zsh/site-functions/_sv
+          install -Dm644 %{_srcdir}/completions/sv.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/sv.fish
+          install -Dm644 %{_srcdir}/assets/svela.desktop %{buildroot}%{_datadir}/applications/svela.desktop
+          install -Dm644 %{_srcdir}/assets/svela.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/svela.svg
+          install -Dm644 %{_srcdir}/config/svela.toml %{buildroot}%{_docdir}/svela/config.toml.example
+          install -Dm644 %{_srcdir}/README.md %{buildroot}%{_docdir}/svela/README.md
+          install -Dm644 %{_srcdir}/LICENSE %{buildroot}%{_licensedir}/svela/LICENSE
+
+          %files
+          %license %{_licensedir}/svela/LICENSE
+          %doc %{_docdir}/svela/README.md
+          %doc %{_docdir}/svela/config.toml.example
+          %{_bindir}/svela
+          %{_bindir}/sv
+          %{_datadir}/bash-completion/completions/sv
+          %{_datadir}/zsh/site-functions/_sv
+          %{_datadir}/fish/vendor_completions.d/sv.fish
+          %{_datadir}/applications/svela.desktop
+          %{_datadir}/icons/hicolor/scalable/apps/svela.svg
+          EOF
+
+          rpmbuild -bb --define "_topdir $TOPDIR" --define "_srcdir $PWD" "$TOPDIR/SPECS/svela.spec"
+          BUILT_RPM="$(find "$TOPDIR/RPMS" -name '*.rpm' | head -n1)"
+          cp "$BUILT_RPM" "dist/svela-${VERSION}-1.fedora.${RPM_ARCH}.rpm"
+
+      - name: Upload Fedora package
+        uses: actions/upload-artifact@v4
+        with:
+          name: svela-fedora
+          path: dist/*.rpm
+
+  build-opensuse:
+    name: Build openSUSE (.rpm)
+    runs-on: ubuntu-latest
+    container:
+      image: opensuse/tumbleweed
+    steps:
+      - name: Install openSUSE build dependencies
+        run: |
+          zypper --non-interactive refresh
+          zypper --non-interactive install --no-recommends \
+            curl ca-certificates git findutils gcc gcc-c++ make pkg-config \
+            libxkbcommon-devel wayland-devel vulkan-devel fontconfig-devel rpm-build gzip tar
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary
+        run: cargo build --release --all-features
+
+      - name: Package openSUSE .rpm
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            RAW_TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            RAW_TAG="$GITHUB_REF_NAME"
+          else
+            RAW_TAG="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          VERSION="$(printf '%s' "${RAW_TAG#v}" | tr '-' '~')"
+          RPM_ARCH="$(uname -m)"
+          TOPDIR="$PWD/rpmbuild"
+
+          rm -rf "$TOPDIR" dist
+          mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} dist
+
+          cat > "$TOPDIR/SPECS/svela.spec" <<EOF
+          %global debug_package %{nil}
+          %global _build_id_links none
+
+          Name:           svela
+          Version:        ${VERSION}
+          Release:        1
+          Summary:        Minimal GPU-accelerated Linux terminal in Rust
+          License:        MIT
+          Group:          System/X11/Terminals
+          URL:            https://github.com/nightranger73/svela
+          Requires:       fontconfig
+          Requires:       libxkbcommon0
+          Requires:       libwayland-client0
+          Requires:       libvulkan1
+          Requires:       hicolor-icon-theme
+          Recommends:     wl-clipboard
+          Recommends:     xclip
+          Recommends:     ffmpeg
+
+          %description
+          Minimal Wayland/X11 terminal emulator written in Rust with kitty-direct
+          inline graphics, a resizable sv side preview panel (text, Markdown,
+          images, video), and built-in clipboard history.
+
+          %install
+          install -Dm755 %{_srcdir}/target/release/svela %{buildroot}%{_bindir}/svela
+          install -Dm755 %{_srcdir}/scripts/sv %{buildroot}%{_bindir}/sv
+          install -Dm644 %{_srcdir}/completions/sv.bash %{buildroot}%{_datadir}/bash-completion/completions/sv
+          install -Dm644 %{_srcdir}/completions/_sv %{buildroot}%{_datadir}/zsh/site-functions/_sv
+          install -Dm644 %{_srcdir}/completions/sv.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/sv.fish
+          install -Dm644 %{_srcdir}/assets/svela.desktop %{buildroot}%{_datadir}/applications/svela.desktop
+          install -Dm644 %{_srcdir}/assets/svela.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/svela.svg
+          install -Dm644 %{_srcdir}/config/svela.toml %{buildroot}%{_docdir}/svela/config.toml.example
+          install -Dm644 %{_srcdir}/README.md %{buildroot}%{_docdir}/svela/README.md
+          install -Dm644 %{_srcdir}/LICENSE %{buildroot}%{_licensedir}/svela/LICENSE
+
+          %files
+          %license %{_licensedir}/svela/LICENSE
+          %doc %{_docdir}/svela/README.md
+          %doc %{_docdir}/svela/config.toml.example
+          %{_bindir}/svela
+          %{_bindir}/sv
+          %{_datadir}/bash-completion/completions/sv
+          %{_datadir}/zsh/site-functions/_sv
+          %{_datadir}/fish/vendor_completions.d/sv.fish
+          %{_datadir}/applications/svela.desktop
+          %{_datadir}/icons/hicolor/scalable/apps/svela.svg
+          EOF
+
+          rpmbuild -bb --define "_topdir $TOPDIR" --define "_srcdir $PWD" "$TOPDIR/SPECS/svela.spec"
+          BUILT_RPM="$(find "$TOPDIR/RPMS" -name '*.rpm' | head -n1)"
+          cp "$BUILT_RPM" "dist/svela-${VERSION}-1.opensuse.${RPM_ARCH}.rpm"
+
+      - name: Upload openSUSE package
+        uses: actions/upload-artifact@v4
+        with:
+          name: svela-opensuse
+          path: dist/*.rpm
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-debian, build-fedora, build-opensuse]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+            TAG="v${VER}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Svela ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ### Linux Packages
+
+            - **Debian / Ubuntu**: `sudo apt install ./svela_*_debian_amd64.deb`
+            - **Fedora**: `sudo dnf install ./svela-*.fedora.x86_64.rpm`
+            - **openSUSE**: `sudo zypper install --allow-unsigned-rpm ./svela-*.opensuse.x86_64.rpm`
+            - **Arch Linux (AUR / PKGBUILD)**: `cd packaging/arch && makepkg -si`

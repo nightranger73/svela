@@ -19,7 +19,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 #[derive(Debug)]
 pub enum AppEvent {
@@ -43,6 +43,7 @@ struct SvelaApp {
     modifiers: ModifiersState,
     cursor_x: f64,
     cursor_y: f64,
+    cursor_icon: CursorIcon,
     dragging_divider: bool,
 }
 
@@ -67,7 +68,53 @@ impl SvelaApp {
             modifiers: ModifiersState::empty(),
             cursor_x: 0.0,
             cursor_y: 0.0,
+            cursor_icon: CursorIcon::Text,
             dragging_divider: false,
+        }
+    }
+
+    fn update_cursor_icon(&mut self) {
+        let Some(win) = &self.window else {
+            return;
+        };
+        let desired = if self.dragging_divider {
+            CursorIcon::ColResize
+        } else if self.clipboard.is_open() {
+            let over_entry = self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.hit_test_clipboard_entry(self.cursor_x, self.cursor_y))
+                .is_some();
+            if over_entry {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        } else if self.sv_panel.is_open() {
+            let divider_x = self.sv_panel.divider_x(win.inner_size().width as f32);
+            if (self.cursor_x as f32 - divider_x).abs() <= 10.0 {
+                CursorIcon::ColResize
+            } else if (self.cursor_x as f32) > divider_x {
+                let over_sv_text = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.hit_test_sv_panel(self.cursor_x, self.cursor_y))
+                    .is_some();
+                if over_sv_text {
+                    CursorIcon::Text
+                } else {
+                    CursorIcon::Default
+                }
+            } else {
+                CursorIcon::Text
+            }
+        } else {
+            CursorIcon::Text
+        };
+
+        if desired != self.cursor_icon {
+            self.cursor_icon = desired;
+            win.set_cursor(desired);
         }
     }
 
@@ -101,6 +148,7 @@ impl SvelaApp {
                 }
             }
         }
+        self.update_cursor_icon();
     }
 
     fn paste_text_to_pty(&mut self, text: &str) {
@@ -241,6 +289,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
         )
         .expect("failed to spawn PTY shell");
 
+        window.set_cursor(CursorIcon::Text);
         window.request_redraw();
 
         self.window = Some(window);
@@ -328,6 +377,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         }
                     }
                 }
+                self.update_cursor_icon();
             }
             WindowEvent::MouseInput {
                 state,
@@ -350,6 +400,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         if let Some(win) = &self.window {
                             win.request_redraw();
                         }
+                        self.update_cursor_icon();
                         return;
                     }
 
@@ -358,6 +409,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                             let divider_x = self.sv_panel.divider_x(win.inner_size().width as f32);
                             if (self.cursor_x as f32 - divider_x).abs() <= 10.0 {
                                 self.dragging_divider = true;
+                                self.update_cursor_icon();
                                 return;
                             }
                             if (self.cursor_x as f32) > divider_x {
@@ -407,6 +459,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     }
                     self.selecting = false;
                     self.dragging_divider = false;
+                    self.update_cursor_icon();
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -482,6 +535,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 // Ctrl+Super(Win)+V toggles the interactive Clipboard History overlay
                 if self.modifiers.control_key() && self.modifiers.super_key() && is_v {
                     self.clipboard.toggle_history();
+                    self.update_cursor_icon();
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }
@@ -523,6 +577,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         }
                         _ => {}
                     }
+                    self.update_cursor_icon();
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }
@@ -558,6 +613,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
                         self.selection = None;
                     }
+                    self.update_cursor_icon();
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }

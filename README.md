@@ -49,11 +49,15 @@ sv ./demo.mp4
 fastfetch --kitty-direct ./image.png
 ```
 
-- `ESC`: close the `sv` side preview panel
+- `ESC`: close the `sv` side preview panel (or clipboard history overlay)
 - `Alt + ← / →` or drag left border: resize the `sv` panel
 - `Alt + M`: toggle rendered Markdown preview vs. raw source for `.md` files
-- `Alt + W`: toggle word wrap in the `sv` text viewer
+- `Alt + W`: toggle word wrap in the `sv` text/Markdown viewer
 - `Alt + T`: toggle the window titlebar at runtime
+- Click & drag: select text inside either the terminal or the `sv` preview panel (both Source and Markdown views)
+- `Ctrl + Shift + C`: copy selected text to system clipboard and clipboard history
+- `Ctrl + Shift + V`: paste from system clipboard (with bracketed paste support)
+- `Ctrl + Super (Win) + V`: open the interactive clipboard history overlay (`↑/↓`, `Enter` or `1–9` to paste, `Del` to remove, `ESC` to close)
 - Mouse wheel / `Shift + PgUp/PgDn` / `Shift + ↑/↓` / `Shift + Home/End`: scroll terminal history (5,000-line scrollback); when hovering over an open `sv` panel, scrolls the previewed file
 
 ## Compositor Window Rules (Niri & Hyprland)
@@ -87,4 +91,3 @@ makepkg -si
 # Generate .SRCINFO before pushing to AUR:
 makepkg --printsrcinfo > .SRCINFO
 ```
-
