@@ -862,6 +862,17 @@ impl Renderer {
                 width,
                 height
             ),
+            PreviewPayload::Svg { path, raster, .. } => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image.svg");
+                if raster.is_some() {
+                    format!(
+                        "{name} (SVG){watch_tag}{sibling_tag}  |  {} (Alt+M)  |  ESC",
+                        if panel.render_markdown() { "Preview" } else { "XML Source" }
+                    )
+                } else {
+                    format!("{name} (SVG Source){watch_tag}{sibling_tag}  |  ESC")
+                }
+            }
             PreviewPayload::Video { path, .. } => format!(
                 "{} (video){watch_tag}{sibling_tag}  |  ESC",
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("video")
@@ -1014,6 +1025,59 @@ impl Renderer {
                     body_h,
                     false,
                 );
+            }
+            PreviewPayload::Svg {
+                cache_id,
+                raster,
+                source_lines,
+                ..
+            } => {
+                if panel.render_markdown() {
+                    if let Some((rw, rh, rgba)) = raster {
+                        self.blit_rgba_lanczos(
+                            *cache_id,
+                            w,
+                            h,
+                            rgba,
+                            *rw as usize,
+                            *rh as usize,
+                            body_x as isize,
+                            body_y as isize,
+                            body_w,
+                            body_h,
+                            false,
+                        );
+                    } else {
+                        self.draw_text_line(
+                            w,
+                            h,
+                            body_x,
+                            body_y,
+                            "Install rsvg-convert (librsvg) for SVG visual preview. Showing XML source:",
+                            palette.muted,
+                            body_w,
+                        );
+                        let start_y = body_y + self.cell_h + 6;
+                        let max_visible = (body_h.saturating_sub(self.cell_h + 6) / self.cell_h.max(1)).max(1);
+                        let start = panel.scroll_line().min(source_lines.len().saturating_sub(1));
+                        for (row_i, line) in source_lines.iter().skip(start).take(max_visible).enumerate() {
+                            let y = start_y + row_i * self.cell_h;
+                            self.draw_text_line(w, h, body_x, y, line, palette.fg, body_w);
+                        }
+                    }
+                } else {
+                    let gutter_chars = 5;
+                    let max_visible = (body_h / self.cell_h.max(1)).max(1);
+                    let start = panel.scroll_line().min(source_lines.len().saturating_sub(1));
+                    let text_max_w = body_w.saturating_sub((gutter_chars + 1) * self.cell_w);
+                    for (row_i, line) in source_lines.iter().skip(start).take(max_visible).enumerate() {
+                        let y = body_y + row_i * self.cell_h;
+                        let num = format!("{:>4}", start + row_i + 1);
+                        self.draw_text_line(w, h, body_x, y, &num, palette.muted, gutter_chars * self.cell_w);
+                        let text_x = body_x + (gutter_chars + 1) * self.cell_w;
+                        self.draw_text_line(w, h, text_x, y, line, palette.fg, text_max_w);
+                    }
+                }
             }
             PreviewPayload::Video {
                 cache_id, poster, ..
