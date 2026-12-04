@@ -145,7 +145,7 @@ jobs:
           URL:            https://github.com/nightranger73/svela
           Requires:       fontconfig
           Requires:       libxkbcommon
-          Requires:       wayland-libs-client
+          Requires:       libwayland-client
           Requires:       vulkan-loader
           Requires:       hicolor-icon-theme
           Recommends:     wl-clipboard
