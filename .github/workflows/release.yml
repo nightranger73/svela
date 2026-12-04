@@ -141,7 +141,7 @@ jobs:
           Version:        ${VERSION}
           Release:        1%{?dist}
           Summary:        Minimal GPU-accelerated Linux terminal in Rust
-          License:        MIT
+          License:        GPL-2.0-only
           URL:            https://github.com/nightranger73/svela
           Requires:       fontconfig
           Requires:       libxkbcommon
@@ -197,6 +197,10 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: opensuse/tumbleweed
+      env:
+        CARGO_HOME: /root/.cargo
+        RUSTUP_HOME: /root/.rustup
+        PATH: /root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     steps:
       - name: Install openSUSE build dependencies
         run: |
@@ -210,8 +214,8 @@ jobs:
       - name: Install Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-            sh -s -- -y --profile minimal --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          printf '%s\n' "$CARGO_HOME/bin" /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin >> "$GITHUB_PATH"
 
       - name: Build release binary
         run: cargo build --release --all-features
@@ -242,7 +246,7 @@ jobs:
           Version:        ${VERSION}
           Release:        1
           Summary:        Minimal GPU-accelerated Linux terminal in Rust
-          License:        MIT
+          License:        GPL-2.0-only
           Group:          System/X11/Terminals
           URL:            https://github.com/nightranger73/svela
           Requires:       fontconfig

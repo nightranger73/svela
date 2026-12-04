@@ -2,7 +2,7 @@
 
 pkgname=svela-git
 _pkgname=svela
-pkgver=0.1.0.r0.g0000000
+pkgver=0.2.0.r0.gbf32cec
 pkgrel=1
 pkgdesc="Minimal Linux terminal in Rust with kitty-direct graphics and sv side preview panel"
 arch=('x86_64' 'aarch64')
