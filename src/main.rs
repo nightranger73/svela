@@ -43,6 +43,7 @@ struct SvelaApp {
     modifiers: ModifiersState,
     cursor_x: f64,
     cursor_y: f64,
+    cursor_inside: bool,
     cursor_icon: CursorIcon,
     dragging_divider: bool,
 }
@@ -68,8 +69,18 @@ impl SvelaApp {
             modifiers: ModifiersState::empty(),
             cursor_x: 0.0,
             cursor_y: 0.0,
-            cursor_icon: CursorIcon::Text,
+            cursor_inside: false,
+            cursor_icon: CursorIcon::Default,
             dragging_divider: false,
+        }
+    }
+
+    fn set_cursor_icon(&mut self, desired: CursorIcon) {
+        if desired != self.cursor_icon {
+            self.cursor_icon = desired;
+            if let Some(win) = &self.window {
+                win.set_cursor(desired);
+            }
         }
     }
 
@@ -77,8 +88,20 @@ impl SvelaApp {
         let Some(win) = &self.window else {
             return;
         };
+        let size = win.inner_size();
+        let win_w = size.width as f64;
+        let win_h = size.height as f64;
+        let margin = (self.config.window.padding as f64).max(6.0);
+
         let desired = if self.dragging_divider {
             CursorIcon::ColResize
+        } else if !self.cursor_inside
+            || self.cursor_x < margin
+            || self.cursor_y < margin
+            || self.cursor_x >= (win_w - margin)
+            || self.cursor_y >= (win_h - margin)
+        {
+            CursorIcon::Default
         } else if self.clipboard.is_open() {
             let over_entry = self
                 .renderer
@@ -91,15 +114,15 @@ impl SvelaApp {
                 CursorIcon::Default
             }
         } else if self.sv_panel.is_open() {
-            let divider_x = self.sv_panel.divider_x(win.inner_size().width as f32);
+            let divider_x = self.sv_panel.divider_x(size.width as f32);
             if (self.cursor_x as f32 - divider_x).abs() <= 10.0 {
                 CursorIcon::ColResize
             } else if (self.cursor_x as f32) > divider_x {
                 let over_sv_text = self
                     .renderer
                     .as_ref()
-                    .and_then(|r| r.hit_test_sv_panel(self.cursor_x, self.cursor_y))
-                    .is_some();
+                    .map(|r| r.is_over_sv_text(self.cursor_x, self.cursor_y))
+                    .unwrap_or(false);
                 if over_sv_text {
                     CursorIcon::Text
                 } else {
@@ -112,10 +135,7 @@ impl SvelaApp {
             CursorIcon::Text
         };
 
-        if desired != self.cursor_icon {
-            self.cursor_icon = desired;
-            win.set_cursor(desired);
-        }
+        self.set_cursor_icon(desired);
     }
 
     fn sync_grid_size(&mut self, width_px: u32, height_px: u32) {
@@ -188,41 +208,121 @@ impl SvelaApp {
     }
 
     fn encode_key_to_pty(&self, key_event: &KeyEvent) -> Option<Vec<u8>> {
-        let ctrl = self.modifiers.control_key();
+        let shift = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
+        let ctrl = self.modifiers.control_key();
+        let xterm_mod: u8 = 1
+            + u8::from(shift)
+            + (u8::from(alt) << 1)
+            + (u8::from(ctrl) << 2);
+        let app_cursor = self.term.app_cursor_keys;
+
+        let cursor_seq = |letter: char| -> Vec<u8> {
+            if xterm_mod > 1 {
+                format!("\x1b[1;{xterm_mod}{letter}").into_bytes()
+            } else if app_cursor {
+                format!("\x1bO{letter}").into_bytes()
+            } else {
+                format!("\x1b[{letter}").into_bytes()
+            }
+        };
+        let tilde_seq = |code: u8| -> Vec<u8> {
+            if xterm_mod > 1 {
+                format!("\x1b[{code};{xterm_mod}~").into_bytes()
+            } else {
+                format!("\x1b[{code}~").into_bytes()
+            }
+        };
+        let fn_ss3_seq = |letter: char| -> Vec<u8> {
+            if xterm_mod > 1 {
+                format!("\x1b[1;{xterm_mod}{letter}").into_bytes()
+            } else {
+                format!("\x1bO{letter}").into_bytes()
+            }
+        };
 
         if ctrl {
             if let Key::Character(c) = &key_event.logical_key {
                 if let Some(ch) = c.chars().next() {
                     let lower = ch.to_ascii_lowercase();
-                    if lower.is_ascii_alphabetic() {
-                        return Some(vec![(lower as u8) - b'a' + 1]);
-                    }
-                    if ch == '[' {
-                        return Some(vec![0x1b]);
-                    }
-                    if ch == ' ' {
-                        return Some(vec![0x00]);
+                    let ctrl_byte = if lower.is_ascii_alphabetic() {
+                        Some((lower as u8) - b'a' + 1)
+                    } else {
+                        match ch {
+                            ' ' | '@' | '2' => Some(0x00),
+                            '[' => Some(0x1b),
+                            '\\' => Some(0x1c),
+                            ']' => Some(0x1d),
+                            '^' | '6' => Some(0x1e),
+                            '_' | '/' => Some(0x1f),
+                            _ => None,
+                        }
+                    };
+                    if let Some(b) = ctrl_byte {
+                        return Some(if alt { vec![0x1b, b] } else { vec![b] });
                     }
                 }
             }
         }
 
         match &key_event.logical_key {
-            Key::Named(NamedKey::Enter) => Some(b"\r".to_vec()),
-            Key::Named(NamedKey::Backspace) => Some(vec![0x7f]),
-            Key::Named(NamedKey::Tab) => Some(b"\t".to_vec()),
+            Key::Named(NamedKey::Enter) => {
+                Some(if alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() })
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if alt {
+                    Some(vec![0x1b, 0x7f])
+                } else if ctrl {
+                    Some(vec![0x08])
+                } else {
+                    Some(vec![0x7f])
+                }
+            }
+            Key::Named(NamedKey::Tab) => {
+                Some(if shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() })
+            }
             Key::Named(NamedKey::Escape) => Some(vec![0x1b]),
-            Key::Named(NamedKey::ArrowUp) => Some(b"\x1b[A".to_vec()),
-            Key::Named(NamedKey::ArrowDown) => Some(b"\x1b[B".to_vec()),
-            Key::Named(NamedKey::ArrowRight) => Some(b"\x1b[C".to_vec()),
-            Key::Named(NamedKey::ArrowLeft) => Some(b"\x1b[D".to_vec()),
-            Key::Named(NamedKey::Home) => Some(b"\x1b[H".to_vec()),
-            Key::Named(NamedKey::End) => Some(b"\x1b[F".to_vec()),
-            Key::Named(NamedKey::Delete) => Some(b"\x1b[3~".to_vec()),
-            Key::Named(NamedKey::PageUp) => Some(b"\x1b[5~".to_vec()),
-            Key::Named(NamedKey::PageDown) => Some(b"\x1b[6~".to_vec()),
-            Key::Named(NamedKey::Space) => Some(b" ".to_vec()),
+            Key::Named(NamedKey::ArrowUp) => Some(cursor_seq('A')),
+            Key::Named(NamedKey::ArrowDown) => Some(cursor_seq('B')),
+            Key::Named(NamedKey::ArrowRight) => Some(cursor_seq('C')),
+            Key::Named(NamedKey::ArrowLeft) => Some(cursor_seq('D')),
+            Key::Named(NamedKey::Home) => Some(cursor_seq('H')),
+            Key::Named(NamedKey::End) => Some(cursor_seq('F')),
+            Key::Named(NamedKey::Insert) => Some(tilde_seq(2)),
+            Key::Named(NamedKey::Delete) => Some(tilde_seq(3)),
+            Key::Named(NamedKey::PageUp) => Some(tilde_seq(5)),
+            Key::Named(NamedKey::PageDown) => Some(tilde_seq(6)),
+            Key::Named(NamedKey::F1) => Some(fn_ss3_seq('P')),
+            Key::Named(NamedKey::F2) => Some(fn_ss3_seq('Q')),
+            Key::Named(NamedKey::F3) => Some(fn_ss3_seq('R')),
+            Key::Named(NamedKey::F4) => Some(fn_ss3_seq('S')),
+            Key::Named(NamedKey::F5) => Some(tilde_seq(15)),
+            Key::Named(NamedKey::F6) => Some(tilde_seq(17)),
+            Key::Named(NamedKey::F7) => Some(tilde_seq(18)),
+            Key::Named(NamedKey::F8) => Some(tilde_seq(19)),
+            Key::Named(NamedKey::F9) => Some(tilde_seq(20)),
+            Key::Named(NamedKey::F10) => Some(tilde_seq(21)),
+            Key::Named(NamedKey::F11) => Some(tilde_seq(23)),
+            Key::Named(NamedKey::F12) => Some(tilde_seq(24)),
+            Key::Named(NamedKey::Space) => {
+                if ctrl {
+                    Some(vec![0x00])
+                } else if alt {
+                    Some(b"\x1b ".to_vec())
+                } else {
+                    Some(b" ".to_vec())
+                }
+            }
+            Key::Character(c) if alt && key_event.text.as_deref().unwrap_or("").is_empty() => {
+                if c.is_empty() {
+                    None
+                } else {
+                    let mut out = Vec::with_capacity(c.len() + 1);
+                    out.push(0x1b);
+                    out.extend_from_slice(c.as_bytes());
+                    Some(out)
+                }
+            }
             _ => {
                 let text = key_event.text.as_deref()?;
                 if text.is_empty() {
@@ -289,7 +389,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
         )
         .expect("failed to spawn PTY shell");
 
-        window.set_cursor(CursorIcon::Text);
+        window.set_cursor(CursorIcon::Default);
         window.request_redraw();
 
         self.window = Some(window);
@@ -345,7 +445,24 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::Focused(false) => {
+                if !self.dragging_divider && !self.selecting {
+                    self.cursor_inside = false;
+                    self.set_cursor_icon(CursorIcon::Default);
+                }
+            }
+            WindowEvent::CursorEntered { .. } => {
+                self.cursor_inside = true;
+                self.update_cursor_icon();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_inside = false;
+                if !self.dragging_divider {
+                    self.set_cursor_icon(CursorIcon::Default);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_inside = true;
                 self.cursor_x = position.x;
                 self.cursor_y = position.y;
                 if self.dragging_divider {
@@ -620,8 +737,13 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     return;
                 }
 
-                // Keyboard terminal scrollback (Shift + PgUp/PgDn/Up/Down/Home/End)
-                if self.modifiers.shift_key() && !self.modifiers.control_key() && !self.modifiers.alt_key() {
+                // Keyboard terminal scrollback (primary screen only — so Shift+Arrows work in nano/vim)
+                if !self.term.is_alt_screen()
+                    && !self.sv_panel.is_open()
+                    && self.modifiers.shift_key()
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                {
                     let page = self.term.rows.saturating_sub(2).max(1) as isize;
                     let handled = match key_event.logical_key {
                         Key::Named(NamedKey::PageUp) => {

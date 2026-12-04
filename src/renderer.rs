@@ -288,6 +288,16 @@ impl Renderer {
         })
     }
 
+    pub fn is_over_sv_text(&self, mx: f64, my: f64) -> bool {
+        if self.sv_rendered_lines.is_empty() || mx < 0.0 || my < 0.0 {
+            return false;
+        }
+        let uy = my.round() as usize;
+        let first_y = self.sv_rendered_lines[0].y_start;
+        let last_y = self.sv_rendered_lines[self.sv_rendered_lines.len() - 1].y_end;
+        uy >= first_y && uy <= last_y
+    }
+
     pub fn hit_test_sv_panel(&self, mx: f64, my: f64) -> Option<GridPoint> {
         if self.sv_rendered_lines.is_empty() || mx < 0.0 || my < 0.0 {
             return None;

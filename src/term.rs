@@ -73,6 +73,7 @@ pub struct TerminalGrid {
     pub cursor_y: usize,
     pub cursor_visible: bool,
     pub bracketed_paste: bool,
+    pub app_cursor_keys: bool,
     pending_wrap: bool,
     saved_cursor: (usize, usize, [u8; 3], Option<[u8; 3]>, bool, bool),
     last_char: char,
@@ -104,6 +105,7 @@ impl TerminalGrid {
             cursor_y: 0,
             cursor_visible: true,
             bracketed_paste: false,
+            app_cursor_keys: false,
             pending_wrap: false,
             saved_cursor: (0, 0, palette.fg, None, false, false),
             last_char: ' ',
@@ -135,6 +137,10 @@ impl TerminalGrid {
 
     fn in_alt_screen(&self) -> bool {
         self.alt_screen.is_some()
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.in_alt_screen()
     }
 
     pub fn scroll_offset(&self) -> usize {
@@ -444,6 +450,8 @@ impl TerminalGrid {
                     self.scroll_top = 0;
                     self.scroll_bottom = self.rows.saturating_sub(1);
                     self.origin_mode = false;
+                    self.app_cursor_keys = false;
+                    self.bracketed_paste = false;
                     self.reset_style();
                     self.clear_all(kitty);
                     self.cursor_x = 0;
@@ -769,6 +777,9 @@ impl TerminalGrid {
                 let enable = action == 'h';
                 for &mode in &params {
                     match mode {
+                        1 => {
+                            self.app_cursor_keys = enable;
+                        }
                         6 => {
                             self.origin_mode = enable;
                             self.cursor_x = 0;
