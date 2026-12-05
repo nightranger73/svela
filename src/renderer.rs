@@ -2726,7 +2726,7 @@ where
         }
 
         let mut token = String::new();
-        let mut push_token =
+        let push_token =
             |tok: &str, lines: &mut Vec<Vec<MdSpan>>, current: &mut Vec<MdSpan>, line_px: &mut usize| {
                 if tok.is_empty() {
                     return;
