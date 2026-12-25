@@ -4,11 +4,11 @@ A GPU-accelerated minimal Linux terminal emulator written in Rust, tailored for 
 
 <img width="960" height="600" alt="screenshot_20261203_171633" src="https://github.com/user-attachments/assets/2cfb31eb-3901-40b5-9210-f03125c8b71c" />
 
-- **Minimal interface**: optional titlebar only, completely hideable via `~/.config/svela/config.toml` (`show_titlebar = false`).
-- **Real PTY shell & VT100/ANSI emulation**: automatically spawns your default shell (`$SHELL`) with 16/256/TrueColor ANSI support, 5,000-line scrollback, fontconfig multi-font fallback, pixel-exact geometric blocks/braille/box-drawing, size queries (`CSI 14t/16t/18t`, `TIOCGWINSZ`), and dynamic resize.
-- **Themes, opacity, and blur from config**: 6 built-in themes (`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `kanagawa`, `paper-light`) with premultiplied alpha transparency.
+- **Minimal interface**: optional titlebar only, completely hideable via `~/.config/svela/config.toml` (`show_titlebar = false`), with live config hot-reload, rounded window corners (`border_radius`), and frosted-glass overlay blur (`blur_radius`).
+- **Real PTY shell & VT100/ANSI emulation**: automatically spawns your default shell (`$SHELL`) with 16/256/TrueColor ANSI support, 5,000-line scrollback, fontconfig multi-font fallback, pixel-exact geometric blocks/braille/box-drawing, OSC 7/8/52/133 integration, size queries (`CSI 14t/16t/18t`, `TIOCGWINSZ`), and dynamic resize/HiDPI scaling.
+- **Themes, opacity, and blur from config**: 6 built-in themes (`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `kanagawa`, `paper-light`) with premultiplied alpha transparency and instant hot-reload across screen & scrollback.
 - **Full Kitty Graphics Protocol support**: native APC parser (`t=d`, `t=f`, `t=t`, `o=z` zlib, `f=100|32|24`, `a=q|T|t|p|d`, chunking `m=1|0`), capability replies, scrollback-synced placements, and Lanczos3 anti-aliased scaling (works seamlessly with `fastfetch --logo` and `fastfetch --kitty-direct`).
-- **`sv <filename>` side preview panel**: built-in shell helper with Bash, Zsh, and Fish tab completion that opens a resizable partial side overlay (word wrap via `Alt+W`, instant dismiss via `ESC`) for text/code, images, and video frames.
+- **`sv <filename>` side preview panel**: built-in shell helper with Bash, Zsh, and Fish tab completion that opens a resizable partial side overlay (`sv file:line`, `sv -w/--watch`, `cmd | sv`, word wrap via `Alt+W`, instant dismiss via `ESC`) for text/code, Markdown, JSON, PDF, DOCX/ODT/EPUB, ZIP/TAR archives, images, SVG, binary hex dumps, and video frames.
 
 ## Linux Build Requirements
 
@@ -41,23 +41,32 @@ svela
 
 # From inside the shell, open the side preview panel (ESC to close)
 sv README.md
-sv src/main.rs
+sv src/main.rs:42
+sv -w ./notes.md
+git diff | sv
 sv ./screenshot.png
+sv ./manual.pdf
 sv ./demo.mp4
 
 # Test Kitty graphics with fastfetch
 fastfetch --kitty-direct ./image.png
 ```
 
-- `ESC`: close the `sv` side preview panel (or clipboard history overlay)
+- `ESC`: close the `sv` side preview panel (or clipboard history / folder tree / search overlay)
 - `Alt + ← / →` or drag left border: resize the `sv` panel
-- `Alt + M`: toggle rendered Markdown preview vs. raw source for `.md` files
+- `← / →` or `[` / `]`: step through sibling files/media when the `sv` panel is open
+- `Alt + M`: toggle rendered Markdown/SVG preview vs. raw source
 - `Alt + W`: toggle word wrap in the `sv` text/Markdown viewer
 - `Alt + T`: toggle the window titlebar at runtime
-- Click & drag: select text inside either the terminal or the `sv` preview panel (both Source and Markdown views)
-- `Ctrl + Shift + C`: copy selected text to system clipboard and clipboard history
-- `Ctrl + Shift + V`: paste from system clipboard (with bracketed paste support)
-- `Ctrl + Super (Win) + V`: open the interactive clipboard history overlay (`↑/↓`, `Enter` or `1–9` to paste, `Del` to remove, `ESC` to close)
+- `Ctrl + +` / `Ctrl + -` / `Ctrl + 0`: zoom terminal font size in/out/reset
+- `Ctrl + Shift + F`: open interactive scrollback search (`Enter` / `Shift + Enter` or `↑/↓` to jump matches)
+- `Ctrl + Shift + O`: open the last command's output (OSC 133 or recent buffer) in the `sv` panel
+- `Ctrl + Shift + ↑ / ↓`: jump between shell prompts (OSC 133)
+- `Ctrl + Super (Win) + D`: toggle the left folder tree drawer (`↑/↓` or `j/k`, `←/→` or `h/l` to fold, `.` hidden folders, `Enter` to `cd`)
+- `Ctrl + Super (Win) + V`: open the searchable & pinnable clipboard history overlay (type to filter, `↑/↓`, `Enter` or `Alt + 1–9` to paste, `Tab` to pin, `Del` to remove, `ESC` to close)
+- `Ctrl + Click` / `Alt + Click`: open URLs in browser / open `file:line` paths directly in `sv`; drag & drop files to paste escaped path (or hold `Alt` to preview in `sv`)
+- Click & drag (double/triple-click for word/line): select text inside either the terminal or the `sv` preview panel (both Source and Markdown views)
+- `Ctrl + Shift + C` / `Ctrl + Shift + V` / Middle-click: copy/paste via system clipboard and PRIMARY selection (with bracketed paste & OSC 52 support)
 - Mouse wheel / `Shift + PgUp/PgDn` / `Shift + ↑/↓` / `Shift + Home/End`: scroll terminal history (5,000-line scrollback); when hovering over an open `sv` panel, scrolls the previewed file
 
 ## Compositor Window Rules (Niri & Hyprland)
