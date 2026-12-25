@@ -20,6 +20,43 @@ pub enum CellColor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnderlineStyle {
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HintTarget {
+    Url(String),
+    FilePath { path: PathBuf, line: Option<usize> },
+    GitHash(String),
+}
+
+impl HintTarget {
+    pub fn copy_text(&self) -> String {
+        match self {
+            Self::Url(u) => u.clone(),
+            Self::FilePath { path, line: Some(l) } => format!("{}:{l}", path.display()),
+            Self::FilePath { path, line: None } => path.display().to_string(),
+            Self::GitHash(h) => h.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenHint {
+    pub label: String,
+    pub vis_row: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+    pub target: HintTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
     Block,
     Underline,
@@ -39,7 +76,8 @@ pub struct Cell {
     pub bg: Option<CellColor>,
     pub bold: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: UnderlineStyle,
+    pub underline_color: Option<CellColor>,
     pub dim: bool,
     pub strikethrough: bool,
     pub hyperlink_id: Option<u32>,
@@ -54,7 +92,8 @@ impl Cell {
             bg: None,
             bold: false,
             italic: false,
-            underline: false,
+            underline: UnderlineStyle::None,
+            underline_color: None,
             dim: false,
             strikethrough: false,
             hyperlink_id: None,
@@ -104,7 +143,8 @@ struct SavedCursorState {
     bg: Option<CellColor>,
     bold: bool,
     italic: bool,
-    underline: bool,
+    underline: UnderlineStyle,
+    underline_color: Option<CellColor>,
     dim: bool,
     strikethrough: bool,
     inverse: bool,
@@ -128,6 +168,10 @@ pub struct TerminalGrid {
     pub app_cursor_keys: bool,
     pub mouse_mode: u16,
     pub mouse_sgr: bool,
+    pub synchronized_output: bool,
+    sync_started_at: Option<Instant>,
+    kitty_kbd_stack: Vec<u8>,
+    alt_kitty_kbd_stack: Vec<u8>,
     pub cwd: Option<PathBuf>,
     pending_wrap: bool,
     saved_cursor: SavedCursorState,
@@ -137,7 +181,8 @@ pub struct TerminalGrid {
     cur_bg: Option<CellColor>,
     cur_bold: bool,
     cur_italic: bool,
-    cur_underline: bool,
+    cur_underline: UnderlineStyle,
+    cur_underline_color: Option<CellColor>,
     cur_dim: bool,
     cur_strikethrough: bool,
     cur_inverse: bool,
@@ -177,6 +222,10 @@ impl TerminalGrid {
             app_cursor_keys: false,
             mouse_mode: 0,
             mouse_sgr: false,
+            synchronized_output: false,
+            sync_started_at: None,
+            kitty_kbd_stack: Vec::new(),
+            alt_kitty_kbd_stack: Vec::new(),
             cwd: None,
             pending_wrap: false,
             saved_cursor: SavedCursorState {
@@ -186,7 +235,8 @@ impl TerminalGrid {
                 bg: None,
                 bold: false,
                 italic: false,
-                underline: false,
+                underline: UnderlineStyle::None,
+                underline_color: None,
                 dim: false,
                 strikethrough: false,
                 inverse: false,
@@ -197,7 +247,8 @@ impl TerminalGrid {
             cur_bg: None,
             cur_bold: false,
             cur_italic: false,
-            cur_underline: false,
+            cur_underline: UnderlineStyle::None,
+            cur_underline_color: None,
             cur_dim: false,
             cur_strikethrough: false,
             cur_inverse: false,
@@ -220,6 +271,37 @@ impl TerminalGrid {
         self.palette = palette;
     }
 
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        if self.in_alt_screen() {
+            self.alt_kitty_kbd_stack.last().copied().unwrap_or(0)
+        } else {
+            self.kitty_kbd_stack.last().copied().unwrap_or(0)
+        }
+    }
+
+    fn active_kitty_kbd_stack_mut(&mut self) -> &mut Vec<u8> {
+        if self.in_alt_screen() {
+            &mut self.alt_kitty_kbd_stack
+        } else {
+            &mut self.kitty_kbd_stack
+        }
+    }
+
+    /// Returns true while DEC mode 2026 synchronized output is active (auto-expires after 120ms safety timeout).
+    pub fn is_sync_output_active(&mut self) -> bool {
+        if !self.synchronized_output {
+            return false;
+        }
+        if let Some(started) = self.sync_started_at {
+            if started.elapsed() >= Duration::from_millis(120) {
+                self.synchronized_output = false;
+                self.sync_started_at = None;
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn resolve_color(&self, color: CellColor) -> [u8; 3] {
         match color {
             CellColor::DefaultFg => self.palette.fg,
@@ -237,6 +319,10 @@ impl TerminalGrid {
         cell.bg.map(|c| self.resolve_color(c))
     }
 
+    pub fn cell_underline_color(&self, cell: &Cell) -> Option<[u8; 3]> {
+        cell.underline_color.map(|c| self.resolve_color(c))
+    }
+
     fn blank_cell(&self) -> Cell {
         let bg = if self.cur_inverse {
             Some(self.cur_fg)
@@ -249,7 +335,8 @@ impl TerminalGrid {
             bg,
             bold: false,
             italic: false,
-            underline: false,
+            underline: UnderlineStyle::None,
+            underline_color: None,
             dim: false,
             strikethrough: false,
             hyperlink_id: None,
@@ -524,6 +611,139 @@ impl TerminalGrid {
         None
     }
 
+    /// Scans visible screen rows for URLs, OSC 8 links, existing file paths (`file:line`),
+    /// and git commit hashes, returning keyboard-selectable Quick Hints with home-row labels.
+    pub fn collect_visible_hints(&self) -> Vec<ScreenHint> {
+        let mut raw_hints: Vec<(usize, usize, usize, HintTarget)> = Vec::new();
+        let is_delim = |ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+                )
+        };
+
+        for vis_row in 0..self.rows {
+            let abs_row = self.visible_to_abs_row(vis_row);
+            let chars = self.abs_row_chars(abs_row);
+
+            // 1. Collect OSC 8 hyperlink spans first
+            let mut osc_covered = vec![false; self.cols];
+            let mut col = 0;
+            while col < self.cols {
+                if let Some(cell) = self.abs_cell(abs_row, col) {
+                    if let Some(id) = cell.hyperlink_id {
+                        if let Some(uri) = self.hyperlink_url(id) {
+                            let start = col;
+                            while col + 1 < self.cols
+                                && self
+                                    .abs_cell(abs_row, col + 1)
+                                    .and_then(|c| c.hyperlink_id)
+                                    == Some(id)
+                            {
+                                col += 1;
+                            }
+                            for flag in &mut osc_covered[start..=col] {
+                                *flag = true;
+                            }
+                            raw_hints.push((
+                                vis_row,
+                                start,
+                                col,
+                                HintTarget::Url(uri.to_string()),
+                            ));
+                        }
+                    }
+                }
+                col += 1;
+            }
+
+            // 2. Scan delimited tokens for URLs, local file[:line] paths, and git commit hashes
+            let mut c = 0;
+            while c < chars.len() {
+                if is_delim(chars[c]) || osc_covered[c] {
+                    c += 1;
+                    continue;
+                }
+                let start = c;
+                while c < chars.len() && !is_delim(chars[c]) && !osc_covered[c] {
+                    c += 1;
+                }
+                let end_raw = c - 1;
+                let token: String = chars[start..=end_raw].iter().collect();
+                let trimmed = token.trim_end_matches(['.', ',', ';', '!', '?', ':']);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let trimmed_len = trimmed.chars().count();
+                let end = start + trimmed_len.saturating_sub(1);
+
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    raw_hints.push((vis_row, start, end, HintTarget::Url(trimmed.to_string())));
+                    continue;
+                }
+
+                // Local file path (optional :line or :line:col)
+                let (path_part, line) = parse_path_and_line(trimmed);
+                if !path_part.is_empty()
+                    && (path_part.contains('/') || path_part.contains('.') || line.is_some())
+                {
+                    let expanded = if let Some(rest) = path_part.strip_prefix("~/") {
+                        std::env::var_os("HOME")
+                            .map(|h| PathBuf::from(h).join(rest))
+                            .unwrap_or_else(|| PathBuf::from(path_part))
+                    } else {
+                        PathBuf::from(path_part)
+                    };
+                    let candidate = if expanded.is_absolute() {
+                        expanded
+                    } else if let Some(cwd) = &self.cwd {
+                        cwd.join(&expanded)
+                    } else if let Ok(cur) = std::env::current_dir() {
+                        cur.join(&expanded)
+                    } else {
+                        expanded
+                    };
+                    if candidate.is_file() {
+                        raw_hints.push((
+                            vis_row,
+                            start,
+                            end,
+                            HintTarget::FilePath {
+                                path: candidate,
+                                line,
+                            },
+                        ));
+                        continue;
+                    }
+                }
+
+                // Git commit SHA (7..=40 lowercase hex chars with both a digit and a..=f)
+                if is_git_commit_hash(trimmed) {
+                    raw_hints.push((
+                        vis_row,
+                        start,
+                        end,
+                        HintTarget::GitHash(trimmed.to_string()),
+                    ));
+                }
+            }
+        }
+
+        let labels = generate_hint_labels(raw_hints.len());
+        raw_hints
+            .into_iter()
+            .zip(labels)
+            .map(|((vis_row, col_start, col_end, target), label)| ScreenHint {
+                label,
+                vis_row,
+                col_start,
+                col_end,
+                target,
+            })
+            .collect()
+    }
+
     /// Case-insensitive scrollback + live screen search. Returns (abs_row, col_start, col_end_inclusive).
     pub fn search_matches(&self, query: &str) -> Vec<(usize, usize, usize)> {
         let q: Vec<char> = query.to_lowercase().chars().collect();
@@ -665,6 +885,7 @@ impl TerminalGrid {
 
     fn leave_alt_screen(&mut self, restore_cursor: bool, kitty: &mut KittyDirectStore) {
         kitty.clear_placements(true);
+        self.alt_kitty_kbd_stack.clear();
         if let Some(saved) = self.alt_screen.take() {
             if saved.cols == self.cols && saved.rows == self.rows {
                 self.cells = saved.cells;
@@ -813,6 +1034,10 @@ impl TerminalGrid {
                     self.bracketed_paste = false;
                     self.mouse_mode = 0;
                     self.mouse_sgr = false;
+                    self.synchronized_output = false;
+                    self.sync_started_at = None;
+                    self.kitty_kbd_stack.clear();
+                    self.alt_kitty_kbd_stack.clear();
                     self.cursor_shape = CursorShape::Block;
                     self.cur_hyperlink = None;
                     self.reset_style();
@@ -947,6 +1172,7 @@ impl TerminalGrid {
             bold: self.cur_bold,
             italic: self.cur_italic,
             underline: self.cur_underline,
+            underline_color: self.cur_underline_color,
             dim: self.cur_dim,
             strikethrough: self.cur_strikethrough,
             inverse: self.cur_inverse,
@@ -961,6 +1187,7 @@ impl TerminalGrid {
         self.cur_bold = self.saved_cursor.bold;
         self.cur_italic = self.saved_cursor.italic;
         self.cur_underline = self.saved_cursor.underline;
+        self.cur_underline_color = self.saved_cursor.underline_color;
         self.cur_dim = self.saved_cursor.dim;
         self.cur_strikethrough = self.saved_cursor.strikethrough;
         self.cur_inverse = self.saved_cursor.inverse;
@@ -1019,6 +1246,7 @@ impl TerminalGrid {
                 bold: self.cur_bold,
                 italic: self.cur_italic,
                 underline: self.cur_underline,
+                underline_color: self.cur_underline_color,
                 dim: self.cur_dim,
                 strikethrough: self.cur_strikethrough,
                 hyperlink_id: self.cur_hyperlink,
@@ -1033,6 +1261,7 @@ impl TerminalGrid {
                 bold: self.cur_bold,
                 italic: self.cur_italic,
                 underline: self.cur_underline,
+                underline_color: self.cur_underline_color,
                 dim: self.cur_dim,
                 strikethrough: self.cur_strikethrough,
                 hyperlink_id: self.cur_hyperlink,
@@ -1329,6 +1558,71 @@ impl TerminalGrid {
             return;
         }
 
+        // DECRQM: Request DEC Private Mode (CSI ? Ps $ p)
+        if action == 'p' && raw.starts_with('?') && raw.ends_with('$') {
+            if let Ok(mode) = raw[1..raw.len() - 1].parse::<usize>() {
+                let status: u8 = match mode {
+                    1 => if self.app_cursor_keys { 1 } else { 2 },
+                    6 => if self.origin_mode { 1 } else { 2 },
+                    25 => if self.cursor_visible { 1 } else { 2 },
+                    1000 | 1002 | 1003 => if self.mouse_mode == mode as u16 { 1 } else { 2 },
+                    1006 => if self.mouse_sgr { 1 } else { 2 },
+                    1049 => if self.in_alt_screen() { 1 } else { 2 },
+                    2004 => if self.bracketed_paste { 1 } else { 2 },
+                    2026 => if self.synchronized_output { 1 } else { 2 },
+                    _ => 0,
+                };
+                outcome
+                    .pty_replies
+                    .push(format!("\x1b[?{mode};{status}$y").into_bytes());
+            }
+            return;
+        }
+
+        // Kitty Keyboard Protocol progressive enhancement (CSI ? u, CSI > flags u, CSI < n u, CSI = flags;mode u)
+        if action == 'u' {
+            if raw == "?" {
+                let flags = self.kitty_keyboard_flags();
+                outcome
+                    .pty_replies
+                    .push(format!("\x1b[?{flags}u").into_bytes());
+                return;
+            }
+            if let Some(rest) = raw.strip_prefix('>') {
+                let flags = rest.parse::<u8>().unwrap_or(0);
+                let stack = self.active_kitty_kbd_stack_mut();
+                if stack.len() >= 32 {
+                    stack.remove(0);
+                }
+                stack.push(flags);
+                return;
+            }
+            if let Some(rest) = raw.strip_prefix('<') {
+                let count = rest.parse::<usize>().unwrap_or(1).max(1);
+                let stack = self.active_kitty_kbd_stack_mut();
+                let new_len = stack.len().saturating_sub(count);
+                stack.truncate(new_len);
+                return;
+            }
+            if let Some(rest) = raw.strip_prefix('=') {
+                let mut parts = rest.split(';');
+                let flags = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+                let mode = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
+                let stack = self.active_kitty_kbd_stack_mut();
+                if stack.is_empty() {
+                    stack.push(0);
+                }
+                if let Some(top) = stack.last_mut() {
+                    match mode {
+                        2 => *top |= flags,
+                        3 => *top &= !flags,
+                        _ => *top = flags,
+                    }
+                }
+                return;
+            }
+        }
+
         let is_private = raw.starts_with('?');
         let is_secondary = raw.starts_with('>');
         let cleaned = raw.trim_start_matches(['?', '>', '!', '=']);
@@ -1392,6 +1686,10 @@ impl TerminalGrid {
                         }
                         2004 => {
                             self.bracketed_paste = enable;
+                        }
+                        2026 => {
+                            self.synchronized_output = enable;
+                            self.sync_started_at = if enable { Some(Instant::now()) } else { None };
                         }
                         _ => {}
                     }
@@ -1636,7 +1934,17 @@ impl TerminalGrid {
                 let code = parts.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
                 let mode = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
                 match (code, mode) {
-                    (4, m) => self.cur_underline = m > 0,
+                    (4, m) => {
+                        self.cur_underline = match m {
+                            0 => UnderlineStyle::None,
+                            1 => UnderlineStyle::Single,
+                            2 => UnderlineStyle::Double,
+                            3 => UnderlineStyle::Curly,
+                            4 => UnderlineStyle::Dotted,
+                            5 => UnderlineStyle::Dashed,
+                            _ => UnderlineStyle::Single,
+                        };
+                    }
                     (38, 5) => {
                         if let Some(idx) = parts.get(2).and_then(|s| s.parse::<u8>().ok()) {
                             self.cur_fg = CellColor::Ansi(idx);
@@ -1647,7 +1955,12 @@ impl TerminalGrid {
                             self.cur_bg = Some(CellColor::Ansi(idx));
                         }
                     }
-                    (38, 2) | (48, 2) => {
+                    (58, 5) => {
+                        if let Some(idx) = parts.get(2).and_then(|s| s.parse::<u8>().ok()) {
+                            self.cur_underline_color = Some(CellColor::Ansi(idx));
+                        }
+                    }
+                    (38, 2) | (48, 2) | (58, 2) => {
                         let (r, g, b) = if parts.len() >= 6 {
                             (
                                 parts[3].parse::<u8>().unwrap_or(0),
@@ -1663,10 +1976,10 @@ impl TerminalGrid {
                         } else {
                             (0, 0, 0)
                         };
-                        if code == 38 {
-                            self.cur_fg = CellColor::Rgb([r, g, b]);
-                        } else {
-                            self.cur_bg = Some(CellColor::Rgb([r, g, b]));
+                        match code {
+                            38 => self.cur_fg = CellColor::Rgb([r, g, b]),
+                            48 => self.cur_bg = Some(CellColor::Rgb([r, g, b])),
+                            _ => self.cur_underline_color = Some(CellColor::Rgb([r, g, b])),
                         }
                     }
                     _ => {}
@@ -1681,7 +1994,7 @@ impl TerminalGrid {
                 1 => self.cur_bold = true,
                 2 => self.cur_dim = true,
                 3 => self.cur_italic = true,
-                4 => self.cur_underline = true,
+                4 => self.cur_underline = UnderlineStyle::Single,
                 7 => self.cur_inverse = true,
                 9 => self.cur_strikethrough = true,
                 22 => {
@@ -1689,13 +2002,14 @@ impl TerminalGrid {
                     self.cur_dim = false;
                 }
                 23 => self.cur_italic = false,
-                24 => self.cur_underline = false,
+                24 => self.cur_underline = UnderlineStyle::None,
                 27 => self.cur_inverse = false,
                 29 => self.cur_strikethrough = false,
                 30..=37 => self.cur_fg = CellColor::Ansi((val - 30) as u8),
                 39 => self.cur_fg = CellColor::DefaultFg,
                 40..=47 => self.cur_bg = Some(CellColor::Ansi((val - 40) as u8)),
                 49 => self.cur_bg = None,
+                59 => self.cur_underline_color = None,
                 90..=97 => self.cur_fg = CellColor::Ansi((8 + (val - 90)) as u8),
                 100..=107 => self.cur_bg = Some(CellColor::Ansi((8 + (val - 100)) as u8)),
                 38 if i + 2 < tokens.len() && tokens[i + 1] == "5" => {
@@ -1706,6 +2020,11 @@ impl TerminalGrid {
                 48 if i + 2 < tokens.len() && tokens[i + 1] == "5" => {
                     let idx = tokens[i + 2].parse::<u8>().unwrap_or(0);
                     self.cur_bg = Some(CellColor::Ansi(idx));
+                    i += 2;
+                }
+                58 if i + 2 < tokens.len() && tokens[i + 1] == "5" => {
+                    let idx = tokens[i + 2].parse::<u8>().unwrap_or(0);
+                    self.cur_underline_color = Some(CellColor::Ansi(idx));
                     i += 2;
                 }
                 38 if i + 4 < tokens.len() && tokens[i + 1] == "2" => {
@@ -1724,6 +2043,14 @@ impl TerminalGrid {
                     ]));
                     i += 4;
                 }
+                58 if i + 4 < tokens.len() && tokens[i + 1] == "2" => {
+                    self.cur_underline_color = Some(CellColor::Rgb([
+                        tokens[i + 2].parse::<u8>().unwrap_or(0),
+                        tokens[i + 3].parse::<u8>().unwrap_or(0),
+                        tokens[i + 4].parse::<u8>().unwrap_or(0),
+                    ]));
+                    i += 4;
+                }
                 _ => {}
             }
             i += 1;
@@ -1735,7 +2062,8 @@ impl TerminalGrid {
         self.cur_bg = None;
         self.cur_bold = false;
         self.cur_italic = false;
-        self.cur_underline = false;
+        self.cur_underline = UnderlineStyle::None;
+        self.cur_underline_color = None;
         self.cur_dim = false;
         self.cur_strikethrough = false;
         self.cur_inverse = false;
@@ -1755,6 +2083,46 @@ impl TerminalGrid {
         let b = (n % 6) * 51;
         [r, g, b]
     }
+}
+
+fn is_git_commit_hash(token: &str) -> bool {
+    let len = token.len();
+    if !(7..=40).contains(&len) {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_hex_letter = false;
+    for b in token.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if (b'a'..=b'f').contains(&b) {
+            has_hex_letter = true;
+        } else {
+            return false;
+        }
+    }
+    has_digit && has_hex_letter
+}
+
+fn generate_hint_labels(count: usize) -> Vec<String> {
+    const ALPHABET: &[u8] = b"asdfghjklqwertyuiopzxcvbnm";
+    let mut out = Vec::with_capacity(count);
+    if count <= ALPHABET.len() {
+        for &b in ALPHABET.iter().take(count) {
+            out.push((b as char).to_string());
+        }
+        return out;
+    }
+    // Two-letter prefix-free labels when there are more than 26 hints
+    'outer: for &first in ALPHABET {
+        for &second in ALPHABET {
+            out.push(format!("{}{}", first as char, second as char));
+            if out.len() >= count {
+                break 'outer;
+            }
+        }
+    }
+    out
 }
 
 fn parse_path_and_line(token: &str) -> (&str, Option<usize>) {
@@ -1863,7 +2231,7 @@ mod tests {
             &kitty_cfg,
         );
         assert!(grid.cells[0].italic);
-        assert!(grid.cells[0].underline);
+        assert_eq!(grid.cells[0].underline, UnderlineStyle::Single);
         assert!(grid.cells[0].dim);
         assert!(grid.cells[0].strikethrough);
         assert_eq!(grid.cursor_shape, CursorShape::Bar);
@@ -1986,5 +2354,43 @@ mod tests {
         // Interleaved ESC inside incomplete CSI should start a fresh escape sequence
         grid.feed(b"\x1b[12\x1b[1;1HZ", &mut kitty, 9, 19, &kitty_cfg);
         assert_eq!(grid.cells[0].ch, 'Z');
+    }
+
+    #[test]
+    fn supports_dec2026_decrqm_kitty_kbd_underlines_and_hints() {
+        let mut grid = TerminalGrid::new(60, 6, ThemePreset::TokyoNight.palette());
+        let mut kitty = KittyDirectStore::default();
+        let kitty_cfg = KittyConfig::default();
+
+        // DEC 2026 + DECRQM query
+        let out = grid.feed(b"\x1b[?2026h\x1b[?2026$p", &mut kitty, 9, 19, &kitty_cfg);
+        assert!(grid.synchronized_output);
+        assert_eq!(out.pty_replies, vec![b"\x1b[?2026;1$y".to_vec()]);
+        grid.feed(b"\x1b[?2026l", &mut kitty, 9, 19, &kitty_cfg);
+        assert!(!grid.synchronized_output);
+
+        // Kitty Keyboard Protocol push / query / pop
+        let out = grid.feed(b"\x1b[>1u\x1b[?u", &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(grid.kitty_keyboard_flags(), 1);
+        assert_eq!(out.pty_replies, vec![b"\x1b[?1u".to_vec()]);
+        grid.feed(b"\x1b[<1u", &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(grid.kitty_keyboard_flags(), 0);
+
+        // Curly underline + SGR 58 underline color
+        grid.feed(
+            b"\x1b[4:3;58:2::255:80:80mE\x1b[0m https://svela.dev a1b2c3d",
+            &mut kitty,
+            9,
+            19,
+            &kitty_cfg,
+        );
+        assert_eq!(grid.cells[0].underline, UnderlineStyle::Curly);
+        assert_eq!(grid.cell_underline_color(&grid.cells[0]), Some([255, 80, 80]));
+
+        // Quick Hints detects URL and git commit SHA
+        let hints = grid.collect_visible_hints();
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].target, HintTarget::Url("https://svela.dev".into()));
+        assert_eq!(hints[1].target, HintTarget::GitHash("a1b2c3d".into()));
     }
 }
