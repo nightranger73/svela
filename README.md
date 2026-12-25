@@ -112,6 +112,4 @@ An AUR-ready `PKGBUILD` is included in `packaging/arch/PKGBUILD`:
 ```bash
 cd packaging/arch
 makepkg -si
-# Generate .SRCINFO before pushing to AUR:
-makepkg --printsrcinfo > .SRCINFO
 ```
