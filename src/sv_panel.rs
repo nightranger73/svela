@@ -45,16 +45,22 @@ pub enum PreviewPayload {
 }
 
 pub const SV_CACHE_ID_BASE: u64 = 0x8000_0000_0000_0001;
+const MAX_PREVIEW_LINES: usize = 5000;
+const MAX_PREVIEW_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_PREVIEW_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct SidePreviewPanel {
     width_pct: f32,
     word_wrap: bool,
     render_markdown: bool,
     scroll_line: usize,
+    max_scroll_line: usize,
+    content_version: u64,
     next_cache_id: u64,
     active: Option<PreviewPayload>,
     watch_path: Option<PathBuf>,
     watch_mtime: Option<SystemTime>,
+    watch_len: Option<u64>,
     siblings: Vec<PathBuf>,
     sibling_idx: usize,
 }
@@ -66,10 +72,13 @@ impl SidePreviewPanel {
             word_wrap,
             render_markdown: true,
             scroll_line: 0,
+            max_scroll_line: usize::MAX,
+            content_version: 1,
             next_cache_id: SV_CACHE_ID_BASE,
             active: None,
             watch_path: None,
             watch_mtime: None,
+            watch_len: None,
             siblings: Vec::new(),
             sibling_idx: 0,
         }
@@ -81,6 +90,17 @@ impl SidePreviewPanel {
 
     pub fn is_watching(&self) -> bool {
         self.watch_path.is_some()
+    }
+
+    pub fn content_version(&self) -> u64 {
+        self.content_version
+    }
+
+    pub fn set_max_scroll_line(&mut self, max_line: usize) {
+        self.max_scroll_line = max_line;
+        if self.scroll_line > max_line {
+            self.scroll_line = max_line;
+        }
     }
 
     pub fn sibling_position(&self) -> Option<(usize, usize)> {
@@ -118,13 +138,17 @@ impl SidePreviewPanel {
     pub fn toggle_markdown_mode(&mut self) {
         self.render_markdown = !self.render_markdown;
         self.scroll_line = 0;
+        self.max_scroll_line = usize::MAX;
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
         if delta < 0 {
             self.scroll_line = self.scroll_line.saturating_sub(delta.unsigned_abs());
         } else {
-            self.scroll_line = self.scroll_line.saturating_add(delta as usize);
+            self.scroll_line = self
+                .scroll_line
+                .saturating_add(delta as usize)
+                .min(self.max_scroll_line);
         }
     }
 
@@ -133,12 +157,16 @@ impl SidePreviewPanel {
     }
 
     pub fn dismiss(&mut self) {
+        self.cleanup_pipe_temp_if_any();
         self.active = None;
         self.scroll_line = 0;
+        self.max_scroll_line = usize::MAX;
         self.watch_path = None;
         self.watch_mtime = None;
+        self.watch_len = None;
         self.siblings.clear();
         self.sibling_idx = 0;
+        self.bump_version();
     }
 
     pub fn set_width_pct(&mut self, pct: f32) {
@@ -154,32 +182,56 @@ impl SidePreviewPanel {
     }
 
     pub fn open_inline_text(&mut self, title: &str, content: &str) {
+        self.cleanup_pipe_temp_if_any();
         self.scroll_line = 0;
+        self.max_scroll_line = usize::MAX;
         self.render_markdown = false;
         self.watch_path = None;
         self.watch_mtime = None;
+        self.watch_len = None;
         self.siblings.clear();
         self.sibling_idx = 0;
-        let lines = content.lines().take(5000).map(str::to_string).collect();
+        let lines = content
+            .lines()
+            .take(MAX_PREVIEW_LINES)
+            .map(str::to_string)
+            .collect();
         self.active = Some(PreviewPayload::Text {
             path: PathBuf::from(title),
             lines,
             is_markdown: false,
             highlight_line: None,
         });
+        self.bump_version();
     }
 
-    pub fn open_path_opts(&mut self, path: &Path, line: Option<usize>, watch: bool) -> Result<()> {
-        self.load_file_inner(path, line, true)?;
-        self.refresh_siblings(path);
+    pub fn apply_loaded_payload(
+        &mut self,
+        path: &Path,
+        payload: PreviewPayload,
+        line: Option<usize>,
+        watch: bool,
+        refresh_siblings: bool,
+    ) {
+        self.cleanup_pipe_temp_if_any();
+        self.scroll_line = line.map(|n| n.saturating_sub(4)).unwrap_or(0);
+        self.max_scroll_line = usize::MAX;
+        self.render_markdown = line.is_none();
+        self.active = Some(payload);
+        self.bump_version();
+        if refresh_siblings {
+            self.refresh_siblings(path);
+        }
         if watch {
             self.watch_path = Some(path.to_path_buf());
-            self.watch_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+            let meta = fs::metadata(path).ok();
+            self.watch_mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            self.watch_len = meta.as_ref().map(|m| m.len());
         } else {
             self.watch_path = None;
             self.watch_mtime = None;
+            self.watch_len = None;
         }
-        Ok(())
     }
 
     pub fn step_sibling(&mut self, delta: isize) -> bool {
@@ -193,12 +245,10 @@ impl SidePreviewPanel {
         }
         let target = self.siblings[next].clone();
         let watch = self.watch_path.is_some();
-        if self.load_file_inner(&target, None, true).is_ok() {
+        let cache_id = self.alloc_cache_id();
+        if let Ok(payload) = load_preview_payload(&target, None, cache_id) {
             self.sibling_idx = next;
-            if watch {
-                self.watch_path = Some(target.clone());
-                self.watch_mtime = fs::metadata(&target).and_then(|m| m.modified()).ok();
-            }
+            self.apply_loaded_payload(&target, payload, None, watch, false);
             true
         } else {
             false
@@ -209,142 +259,57 @@ impl SidePreviewPanel {
         let Some(path) = self.watch_path.clone() else {
             return false;
         };
-        let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) else {
+        let Ok(meta) = fs::metadata(&path) else {
             return false;
         };
-        if self.watch_mtime == Some(mtime) {
+        let mtime = meta.modified().ok();
+        let len = Some(meta.len());
+        if self.watch_mtime == mtime && self.watch_len == len {
             return false;
         }
         let preserved_scroll = self.scroll_line;
-        if self.load_file_inner(&path, None, false).is_ok() {
-            self.watch_mtime = Some(mtime);
+        let preserved_md = self.render_markdown;
+        let preserved_hl = match &self.active {
+            Some(PreviewPayload::Text { highlight_line, .. }) => *highlight_line,
+            _ => None,
+        };
+        let cache_id = self.alloc_cache_id();
+        if let Ok(payload) = load_preview_payload(&path, preserved_hl, cache_id) {
+            self.active = Some(payload);
+            self.watch_mtime = mtime;
+            self.watch_len = len;
             self.scroll_line = preserved_scroll;
+            self.max_scroll_line = usize::MAX;
+            self.render_markdown = preserved_md;
+            self.bump_version();
             true
         } else {
             false
         }
     }
 
-    fn load_file_inner(
-        &mut self,
-        path: &Path,
-        line: Option<usize>,
-        reset_scroll: bool,
-    ) -> Result<()> {
-        if !path.exists() {
-            bail!("File not found: {}", path.display());
-        }
-        if reset_scroll {
-            self.scroll_line = line.map(|n| n.saturating_sub(4)).unwrap_or(0);
-            self.render_markdown = line.is_none();
-        }
+    pub fn alloc_cache_id(&mut self) -> u64 {
+        let id = self.next_cache_id;
+        self.next_cache_id = self.next_cache_id.wrapping_add(1).max(SV_CACHE_ID_BASE);
+        id
+    }
 
-        let file_name_lower = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
+    fn bump_version(&mut self) {
+        self.content_version = self.content_version.wrapping_add(1).max(1);
+    }
 
-        // Compound archive extensions first
-        if is_archive_name(&file_name_lower, &ext) {
-            let md = inspect_archive_to_markdown(path, &file_name_lower, &ext);
-            let lines = md.lines().take(5000).map(str::to_string).collect();
-            self.active = Some(PreviewPayload::Text {
-                path: path.to_path_buf(),
-                lines,
-                is_markdown: true,
-                highlight_line: None,
-            });
-            return Ok(());
-        }
-
-        match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "webp" | "gif" => {
-                let img = image::open(path)?.to_rgba8();
-                let (width, height) = img.dimensions();
-                let cache_id = self.alloc_cache_id();
-                self.active = Some(PreviewPayload::Image {
-                    cache_id,
-                    path: path.to_path_buf(),
-                    width,
-                    height,
-                    rgba: img.into_raw(),
-                });
-            }
-            "svg" => {
-                let source = fs::read_to_string(path).unwrap_or_default();
-                let source_lines = source.lines().take(5000).map(str::to_string).collect();
-                let raster = rasterize_svg(path);
-                let cache_id = self.alloc_cache_id();
-                self.active = Some(PreviewPayload::Svg {
-                    cache_id,
-                    path: path.to_path_buf(),
-                    raster,
-                    source_lines,
-                });
-            }
-            "mp4" | "webm" | "mkv" | "mov" => {
-                let poster = extract_video_frame_ffmpeg(path);
-                let cache_id = self.alloc_cache_id();
-                self.active = Some(PreviewPayload::Video {
-                    cache_id,
-                    path: path.to_path_buf(),
-                    poster,
-                });
-            }
-            "pdf" => {
-                let md = pdf_to_markdown(path);
-                let lines = md.lines().take(5000).map(str::to_string).collect();
-                self.active = Some(PreviewPayload::Text {
-                    path: path.to_path_buf(),
-                    lines,
-                    is_markdown: true,
-                    highlight_line: None,
-                });
-            }
-            "docx" | "odt" | "doc" | "rtf" | "epub" => {
-                let md = document_to_markdown(path, &ext);
-                let lines = md.lines().take(5000).map(str::to_string).collect();
-                self.active = Some(PreviewPayload::Text {
-                    path: path.to_path_buf(),
-                    lines,
-                    is_markdown: true,
-                    highlight_line: None,
-                });
-            }
-            "json" => {
-                let raw = fs::read_to_string(path)?;
-                let formatted = if line.is_none() {
-                    pretty_format_json(&raw)
-                } else {
-                    raw
-                };
-                let lines = formatted.lines().take(5000).map(str::to_string).collect();
-                self.active = Some(PreviewPayload::Text {
-                    path: path.to_path_buf(),
-                    lines,
-                    is_markdown: false,
-                    highlight_line: line,
-                });
-            }
-            _ => {
-                let content = fs::read_to_string(path)?;
-                let lines = content.lines().take(5000).map(str::to_string).collect();
-                let is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx");
-                self.active = Some(PreviewPayload::Text {
-                    path: path.to_path_buf(),
-                    lines,
-                    is_markdown,
-                    highlight_line: line,
-                });
+    fn cleanup_pipe_temp_if_any(&self) {
+        let Some(PreviewPayload::Text { path, .. }) = &self.active else {
+            return;
+        };
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("svela-pipe-") && name.ends_with(".txt") {
+                let tmp = std::env::temp_dir();
+                if path.starts_with(&tmp) || path.starts_with("/tmp") {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
-        Ok(())
     }
 
     fn refresh_siblings(&mut self, path: &Path) {
@@ -381,12 +346,194 @@ impl SidePreviewPanel {
             self.siblings = list;
         }
     }
+}
 
-    fn alloc_cache_id(&mut self) -> u64 {
-        let id = self.next_cache_id;
-        self.next_cache_id = self.next_cache_id.wrapping_add(1).max(SV_CACHE_ID_BASE);
-        id
+pub fn load_preview_payload(
+    path: &Path,
+    line: Option<usize>,
+    cache_id: u64,
+) -> Result<PreviewPayload> {
+    if !path.exists() {
+        bail!("File not found: {}", path.display());
     }
+
+    let file_name_lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    // Compound archive extensions first
+    if is_archive_name(&file_name_lower, &ext) {
+        let md = inspect_archive_to_markdown(path, &file_name_lower, &ext);
+        let lines = md
+            .lines()
+            .take(MAX_PREVIEW_LINES)
+            .map(str::to_string)
+            .collect();
+        return Ok(PreviewPayload::Text {
+            path: path.to_path_buf(),
+            lines,
+            is_markdown: true,
+            highlight_line: None,
+        });
+    }
+
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => {
+            let img = image::open(path)?.to_rgba8();
+            let (width, height) = img.dimensions();
+            Ok(PreviewPayload::Image {
+                cache_id,
+                path: path.to_path_buf(),
+                width,
+                height,
+                rgba: img.into_raw(),
+            })
+        }
+        "svg" => {
+            let source_lines = read_text_lines_bounded(path).unwrap_or_default();
+            let raster = rasterize_svg(path);
+            Ok(PreviewPayload::Svg {
+                cache_id,
+                path: path.to_path_buf(),
+                raster,
+                source_lines,
+            })
+        }
+        "mp4" | "webm" | "mkv" | "mov" => {
+            let poster = extract_video_frame_ffmpeg(path);
+            Ok(PreviewPayload::Video {
+                cache_id,
+                path: path.to_path_buf(),
+                poster,
+            })
+        }
+        "pdf" => {
+            let md = pdf_to_markdown(path);
+            let lines = md
+                .lines()
+                .take(MAX_PREVIEW_LINES)
+                .map(str::to_string)
+                .collect();
+            Ok(PreviewPayload::Text {
+                path: path.to_path_buf(),
+                lines,
+                is_markdown: true,
+                highlight_line: None,
+            })
+        }
+        "docx" | "odt" | "doc" | "rtf" | "epub" => {
+            let md = document_to_markdown(path, &ext);
+            let lines = md
+                .lines()
+                .take(MAX_PREVIEW_LINES)
+                .map(str::to_string)
+                .collect();
+            Ok(PreviewPayload::Text {
+                path: path.to_path_buf(),
+                lines,
+                is_markdown: true,
+                highlight_line: None,
+            })
+        }
+        "json" => {
+            let (raw, truncated) = read_utf8_lossy_bounded(path)?;
+            let formatted = if line.is_none() && !truncated {
+                pretty_format_json(&raw)
+            } else {
+                raw
+            };
+            let mut lines: Vec<String> = formatted
+                .lines()
+                .take(MAX_PREVIEW_LINES)
+                .map(str::to_string)
+                .collect();
+            if truncated {
+                lines.push(format!(
+                    "... [truncated preview at {}]",
+                    format_size_human(MAX_PREVIEW_TEXT_BYTES)
+                ));
+            }
+            Ok(PreviewPayload::Text {
+                path: path.to_path_buf(),
+                lines,
+                is_markdown: false,
+                highlight_line: line,
+            })
+        }
+        _ => {
+            let lines = read_text_lines_bounded(path)?;
+            let is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx");
+            Ok(PreviewPayload::Text {
+                path: path.to_path_buf(),
+                lines,
+                is_markdown,
+                highlight_line: line,
+            })
+        }
+    }
+}
+
+fn read_bytes_bounded(path: &Path, limit: u64) -> Result<(Vec<u8>, bool)> {
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    let mut reader = file.take(limit + 1);
+    reader.read_to_end(&mut buf)?;
+    let truncated = (buf.len() as u64) > limit;
+    if truncated {
+        buf.truncate(limit as usize);
+    }
+    Ok((buf, truncated))
+}
+
+fn read_utf8_lossy_bounded(path: &Path) -> Result<(String, bool)> {
+    let (bytes, truncated) = read_bytes_bounded(path, MAX_PREVIEW_TEXT_BYTES)?;
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+}
+
+fn read_text_lines_bounded(path: &Path) -> Result<Vec<String>> {
+    let (bytes, truncated) = read_bytes_bounded(path, MAX_PREVIEW_TEXT_BYTES)?;
+    let sample_len = bytes.len().min(8192);
+    if bytes[..sample_len].contains(&0) {
+        let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(bytes.len() as u64);
+        let mut out = vec![
+            format!("Binary file ({}) — hex preview of first {} bytes:", format_size_human(file_size), bytes.len().min(2048)),
+            String::new(),
+        ];
+        for (offset, chunk) in bytes.iter().take(2048).collect::<Vec<_>>().chunks(16).enumerate() {
+            let mut hex = String::with_capacity(48);
+            let mut ascii = String::with_capacity(16);
+            for (i, &&b) in chunk.iter().enumerate() {
+                if i == 8 {
+                    hex.push(' ');
+                }
+                hex.push_str(&format!("{b:02x} "));
+                ascii.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' });
+            }
+            out.push(format!("{:08x}  {:<49} |{}|", offset * 16, hex, ascii));
+        }
+        return Ok(out);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text
+        .lines()
+        .take(MAX_PREVIEW_LINES)
+        .map(str::to_string)
+        .collect();
+    if truncated || text.lines().nth(MAX_PREVIEW_LINES).is_some() {
+        lines.push(format!(
+            "... [preview capped at {} lines / {}]",
+            MAX_PREVIEW_LINES,
+            format_size_human(MAX_PREVIEW_TEXT_BYTES)
+        ));
+    }
+    Ok(lines)
 }
 
 fn is_media_ext(path: &Path) -> bool {
@@ -575,8 +722,11 @@ fn parse_zip_central_directory(data: &[u8]) -> Option<Vec<ZipEntry>> {
     let mut eocd_pos = None;
     for pos in (search_start..=data.len() - 22).rev() {
         if data.get(pos..pos + 4) == Some(&[0x50, 0x4b, 0x05, 0x06]) {
-            eocd_pos = Some(pos);
-            break;
+            let comment_len = read_u16_le(data, pos + 20).unwrap_or(u16::MAX) as usize;
+            if pos + 22 + comment_len == data.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
         }
     }
     let eocd = eocd_pos?;
@@ -636,6 +786,7 @@ fn extract_zip_member(data: &[u8], entry: &ZipEntry) -> Option<Vec<u8>> {
 fn read_tar_stream_entries<R: Read>(mut reader: R) -> Vec<(String, u64, bool)> {
     let mut entries = Vec::new();
     let mut header = [0u8; 512];
+    let mut pending_long_name: Option<String> = None;
     while entries.len() < 2000 {
         if reader.read_exact(&mut header).is_err() {
             break;
@@ -653,19 +804,39 @@ fn read_tar_stream_entries<R: Read>(mut reader: R) -> Vec<(String, u64, bool)> {
             .unwrap_or(&[]);
         let name_part = String::from_utf8_lossy(name_raw);
         let prefix_part = String::from_utf8_lossy(prefix_raw);
-        let full_name = if prefix_part.is_empty() {
+        let default_name = if prefix_part.is_empty() {
             name_part.into_owned()
         } else {
             format!("{prefix_part}/{name_part}")
         };
         let size_str = String::from_utf8_lossy(&header[124..136]);
-        let size = u64::from_str_radix(size_str.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace()), 8)
-            .unwrap_or(0);
-        let is_dir = header[156] == b'5' || full_name.ends_with('/');
-        if !full_name.is_empty() && header[156] != b'x' && header[156] != b'g' {
+        let size = u64::from_str_radix(
+            size_str.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace()),
+            8,
+        )
+        .unwrap_or(0);
+        let typeflag = header[156];
+        let padded = size.checked_next_multiple_of(512).unwrap_or(0);
+
+        // GNU LongName extension ('L'): payload holds the full path for the next entry
+        if typeflag == b'L' && padded > 0 && padded <= 65_536 {
+            let mut raw = vec![0u8; padded as usize];
+            if reader.read_exact(&mut raw).is_err() {
+                return entries;
+            }
+            let slice = &raw[..(size as usize).min(raw.len())];
+            let trimmed = slice.split(|&b| b == 0).next().unwrap_or(slice);
+            pending_long_name = Some(String::from_utf8_lossy(trimmed).into_owned());
+            continue;
+        }
+
+        let full_name = pending_long_name.take().unwrap_or(default_name);
+        let is_dir = typeflag == b'5' || full_name.ends_with('/');
+        if !full_name.is_empty()
+            && !matches!(typeflag, b'x' | b'g' | b'L' | b'K')
+        {
             entries.push((full_name, size, is_dir));
         }
-        let padded = size.checked_next_multiple_of(512).unwrap_or(0);
         if padded > 0 {
             let mut remaining = padded;
             let mut sink = [0u8; 4096];
@@ -685,8 +856,8 @@ fn inspect_archive_to_markdown(path: &Path, file_name_lower: &str, ext: &str) ->
     let display_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("archive");
     let archive_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
-    // 1. Pure-Rust ZIP inspection
-    if matches!(ext, "zip" | "jar" | "whl") {
+    // 1. Pure-Rust ZIP inspection (capped to avoid excessive RAM allocation)
+    if matches!(ext, "zip" | "jar" | "whl") && archive_size <= MAX_PREVIEW_ARCHIVE_BYTES {
         if let Ok(bytes) = fs::read(path) {
             if let Some(entries) = parse_zip_central_directory(&bytes) {
                 let total_uncomp: u64 = entries.iter().map(|e| e.uncompressed_size as u64).sum();
@@ -783,9 +954,10 @@ fn inspect_archive_to_markdown(path: &Path, file_name_lower: &str, ext: &str) ->
 
 fn document_to_markdown(path: &Path, ext: &str) -> String {
     let display_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("document");
-    let size_str = format_size_human(fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let size_str = format_size_human(file_len);
 
-    if matches!(ext, "docx" | "odt" | "epub") {
+    if matches!(ext, "docx" | "odt" | "epub") && file_len <= MAX_PREVIEW_ARCHIVE_BYTES {
         if let Ok(bytes) = fs::read(path) {
             if let Some(entries) = parse_zip_central_directory(&bytes) {
                 match ext {
@@ -1048,7 +1220,6 @@ fn html_to_markdown(html: &str) -> String {
         match token {
             XmlToken::Tag(tag) => {
                 let name = tag
-                    .trim()
                     .split_whitespace()
                     .next()
                     .unwrap_or("")
@@ -1362,5 +1533,27 @@ mod sv_panel_tests {
         assert!(md.contains("## Page 1"));
         assert!(md.contains("- First item"));
         assert!(md.contains("## Page 2"));
+    }
+
+    #[test]
+    fn clamps_scroll_and_previews_binary_files_safely() {
+        let mut panel = SidePreviewPanel::new(48.0, false);
+        panel.set_max_scroll_line(10);
+        panel.scroll_by(500);
+        assert_eq!(panel.scroll_line(), 10);
+        panel.scroll_by(-3);
+        assert_eq!(panel.scroll_line(), 7);
+
+        let bin_path = std::env::temp_dir().join("svela_test_binary_preview.bin");
+        fs::write(&bin_path, b"\x7fELF\x02\x01\x01\x00hello\x00world").unwrap();
+        let payload = load_preview_payload(&bin_path, None, SV_CACHE_ID_BASE).unwrap();
+        let _ = fs::remove_file(&bin_path);
+        match payload {
+            PreviewPayload::Text { lines, .. } => {
+                assert!(lines[0].contains("Binary file"));
+                assert!(lines.iter().any(|l| l.contains("7f 45 4c 46")));
+            }
+            _ => panic!("expected hex text preview for binary file"),
+        }
     }
 }
