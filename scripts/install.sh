@@ -43,5 +43,9 @@ else
 fi
 
 echo "Installation complete. Make sure $BIN_DIR is in your PATH."
-echo "For Zsh (when not using the Arch package), add to ~/.zshrc if needed:"
+echo "Optional shell integration (OSC 7 CWD + OSC 133 prompt jumps / command output):"
+echo "  Zsh:  eval \"\$(svela --init zsh)\"   (add to ~/.zshrc)"
+echo "  Bash: eval \"\$(svela --init bash)\"  (add to ~/.bashrc)"
+echo "  Fish: svela --init fish | source    (add to ~/.config/fish/config.fish)"
+echo "For Zsh completions (when not using the Arch package), add to ~/.zshrc if needed:"
 echo "  fpath=(\"$ZSH_COMP_DIR\" \$fpath) && autoload -Uz compinit && compinit"
