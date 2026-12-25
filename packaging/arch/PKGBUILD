@@ -2,7 +2,7 @@
 
 pkgname=svela-git
 _pkgname=svela
-pkgver=0.5.0.r0.g0000000
+pkgver=0.5.0.r0.g3f1cdb1
 pkgrel=1
 pkgdesc="Minimal Linux terminal in Rust with kitty-direct graphics and sv side preview panel"
 arch=('x86_64' 'aarch64')
@@ -63,7 +63,7 @@ check() {
   cd "$_pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo test --all-features
+  cargo test --release --all-features
 }
 
 package() {
