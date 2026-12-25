@@ -62,11 +62,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
+    supported_alpha_modes: Vec<wgpu::CompositeAlphaMode>,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -77,8 +80,10 @@ pub struct Renderer {
     fonts: Vec<Font>,
     loaded_font_paths: HashSet<String>,
     probed_fallback_chars: HashSet<char>,
-    glyph_cache: HashMap<(char, u32), (Metrics, Vec<u8>)>,
+    glyph_cache: HashMap<(char, u32, bool), (Metrics, Vec<u8>)>,
     scaled_image_cache: HashMap<(u64, usize, usize), Vec<u8>>,
+    md_cache_key: Option<(u64, usize, u32, bool)>,
+    md_cache_rows: Vec<MdVisualRow>,
     scale_factor: f32,
     cell_w: usize,
     cell_h: usize,
@@ -114,16 +119,25 @@ impl Renderer {
             .await?;
 
         let caps = surface.get_capabilities(&adapter);
-        let surface_format = caps.formats[0];
-        let alpha_mode = if cfg.window.opacity < 1.0
+        let surface_format = caps
+            .formats
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("Surface reported no supported texture formats"))?;
+        let wants_alpha = cfg.window.opacity < 1.0 || cfg.window.border_radius > 0;
+        let alpha_mode = if wants_alpha
             && caps
                 .alpha_modes
                 .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
         {
             wgpu::CompositeAlphaMode::PreMultiplied
         } else {
-            caps.alpha_modes[0]
+            caps.alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto)
         };
+        let supported_alpha_modes = caps.alpha_modes;
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -212,12 +226,12 @@ impl Renderer {
         let (fb_texture, fb_bind_group) =
             create_fb_resources(&device, &bind_group_layout, &sampler, width, height, tex_format);
 
-        let font_px = cfg.font.size.clamp(11.0, 28.0) * scale_factor * 1.15;
+        let font_px = cfg.font.size.clamp(8.0, 36.0) * scale_factor * 1.15;
         let (fonts, loaded_font_paths) = load_system_fonts(&cfg.font.family);
         let (cell_w, cell_h, baseline) = if let Some(f) = fonts.first() {
             let (m, _) = f.rasterize('0', font_px);
-            let cw = (m.advance_width.round() as usize).max(7);
-            let ch = ((font_px * cfg.font.line_height).round() as usize).max(14);
+            let cw = (m.advance_width.round() as usize).max(6);
+            let ch = ((font_px * cfg.font.line_height.clamp(1.1, 2.2)).round() as usize).max(12);
             let base = (font_px * 0.90).round() as usize;
             (cw, ch, base.min(ch.saturating_sub(2)))
         } else {
@@ -229,6 +243,7 @@ impl Renderer {
             device,
             queue,
             surface_config,
+            supported_alpha_modes,
             pipeline,
             bind_group_layout,
             sampler,
@@ -241,6 +256,8 @@ impl Renderer {
             probed_fallback_chars: HashSet::new(),
             glyph_cache: HashMap::new(),
             scaled_image_cache: HashMap::new(),
+            md_cache_key: None,
+            md_cache_rows: Vec::new(),
             scale_factor,
             cell_w,
             cell_h,
@@ -269,6 +286,44 @@ impl Renderer {
         self.cell_h = cell_h;
         self.baseline = baseline;
         self.glyph_cache.clear();
+        self.md_cache_key = None;
+    }
+
+    pub fn set_scale_factor(&mut self, scale_factor: f64, font_pt: f32, line_height: f32) {
+        let clamped = scale_factor.clamp(1.0, 3.0) as f32;
+        if (clamped - self.scale_factor).abs() > 0.01 {
+            self.scale_factor = clamped;
+            self.set_font_size(font_pt, line_height);
+        }
+    }
+
+    pub fn set_font_family(&mut self, family: &str, font_pt: f32, line_height: f32) {
+        let (fonts, loaded_paths) = load_system_fonts(family);
+        if !fonts.is_empty() {
+            self.fonts = fonts;
+            self.loaded_font_paths = loaded_paths;
+            self.probed_fallback_chars.clear();
+            self.set_font_size(font_pt, line_height);
+        }
+    }
+
+    pub fn update_transparency(&mut self, wants_alpha: bool) {
+        let desired = if wants_alpha
+            && self
+                .supported_alpha_modes
+                .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+        {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else {
+            self.supported_alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        };
+        if self.surface_config.alpha_mode != desired {
+            self.surface_config.alpha_mode = desired;
+            self.surface.configure(&self.device, &self.surface_config);
+        }
     }
 
     pub fn cell_size(&self) -> (usize, usize) {
@@ -377,8 +432,14 @@ impl Renderer {
             return String::new();
         }
         let mut out_lines: Vec<String> = Vec::new();
-        for r in start.row..=last_row {
-            let chars: Vec<char> = self.sv_rendered_lines[r].text.chars().collect();
+        for (r, rendered_line) in self
+            .sv_rendered_lines
+            .iter()
+            .enumerate()
+            .take(last_row + 1)
+            .skip(start.row)
+        {
+            let chars: Vec<char> = rendered_line.text.chars().collect();
             if chars.is_empty() {
                 out_lines.push(String::new());
                 continue;
@@ -442,7 +503,7 @@ impl Renderer {
         cfg: &SvelaConfig,
         term: &TerminalGrid,
         kitty: &KittyDirectStore,
-        panel: &SidePreviewPanel,
+        panel: &mut SidePreviewPanel,
         dir_tree: &DirTreePanel,
         selection: Option<TextSelection>,
         clipboard: &ClipboardManager,
@@ -462,18 +523,21 @@ impl Renderer {
         let pr = ((palette.bg[0] as f32) * alpha_f) as u8;
         let pg = ((palette.bg[1] as f32) * alpha_f) as u8;
         let pb = ((palette.bg[2] as f32) * alpha_f) as u8;
-        for px in self.fb_pixels.chunks_exact_mut(4) {
-            px[0] = pr;
-            px[1] = pg;
-            px[2] = pb;
-            px[3] = bg_a;
+        let bg_px = [pr, pg, pb, bg_a];
+        for px in self.fb_pixels.as_chunks_mut::<4>().0 {
+            *px = bg_px;
         }
 
         let pad = cfg.window.padding as usize;
         let scroll_off = term.scroll_offset();
+        let in_alt = term.is_alt_screen();
 
-        // 2. Render Kitty images beneath text (z < 0), synchronized with scrollback
-        for img in kitty.placements.iter().filter(|p| p.z_index < 0) {
+        // 2. Render Kitty images beneath text (z < 0) for the active screen, synced with scrollback
+        for img in kitty
+            .placements
+            .iter()
+            .filter(|p| p.alt_screen == in_alt && p.z_index < 0)
+        {
             let dst_x = pad as isize + (img.placed_col * self.cell_w) as isize;
             let dst_y = pad as isize + (img.placed_row + scroll_off as isize) * (self.cell_h as isize);
             self.blit_rgba_lanczos(
@@ -498,6 +562,15 @@ impl Renderer {
                 break;
             }
             let abs_row = term.visible_to_abs_row(r);
+            // Pre-slice search matches for this row via binary search (O(log M) per row)
+            let row_search_slice = search.as_ref().map(|s| {
+                let first = s.matches.partition_point(|m| m.0 < abs_row);
+                let mut end = first;
+                while end < s.matches.len() && s.matches[end].0 == abs_row {
+                    end += 1;
+                }
+                (first, &s.matches[first..end])
+            });
             for c in 0..term.cols {
                 let px = pad + c * self.cell_w;
                 if px >= w {
@@ -507,13 +580,13 @@ impl Renderer {
                 if cell.continuation {
                     continue;
                 }
-                if let Some(bg) = cell.bg {
+                if let Some(bg) = term.cell_bg(&cell) {
                     fill_rect(&mut self.fb_pixels, w, h, px, py, self.cell_w, self.cell_h, bg, 255);
                 }
-                if let Some(ref s) = search {
-                    for (idx, &(m_row, m_start, m_end)) in s.matches.iter().enumerate() {
-                        if m_row == abs_row && c >= m_start && c <= m_end {
-                            let is_active = idx == s.active_idx;
+                if let (Some(ref s), Some((base_idx, row_matches))) = (&search, row_search_slice) {
+                    for (offset, &(_m_row, m_start, m_end)) in row_matches.iter().enumerate() {
+                        if c >= m_start && c <= m_end {
+                            let is_active = base_idx + offset == s.active_idx;
                             let hl = if is_active { palette.accent } else { [224, 175, 104] };
                             let alpha = if is_active { 165 } else { 85 };
                             fill_rect(&mut self.fb_pixels, w, h, px, py, self.cell_w, self.cell_h, hl, alpha);
@@ -536,14 +609,15 @@ impl Renderer {
                         );
                     }
                 }
+                let base_fg = term.cell_fg(&cell);
                 let fg = if cell.dim {
                     [
-                        ((cell.fg[0] as f32) * 0.62) as u8,
-                        ((cell.fg[1] as f32) * 0.62) as u8,
-                        ((cell.fg[2] as f32) * 0.62) as u8,
+                        ((base_fg[0] as u16 * 158) / 255) as u8,
+                        ((base_fg[1] as u16 * 158) / 255) as u8,
+                        ((base_fg[2] as u16 * 158) / 255) as u8,
                     ]
                 } else {
-                    cell.fg
+                    base_fg
                 };
                 if cell.ch != ' ' && cell.ch != '\0' {
                     self.draw_cell_char(w, h, px, py, cell.ch, fg, cell.bold, cell.italic);
@@ -562,8 +636,12 @@ impl Renderer {
             }
         }
 
-        // 3b. Render Kitty images above text (z >= 0), synchronized with scrollback
-        for img in kitty.placements.iter().filter(|p| p.z_index >= 0) {
+        // 3b. Render Kitty images above text (z >= 0) for the active screen, synced with scrollback
+        for img in kitty
+            .placements
+            .iter()
+            .filter(|p| p.alt_screen == in_alt && p.z_index >= 0)
+        {
             let dst_x = pad as isize + (img.placed_col * self.cell_w) as isize;
             let dst_y = pad as isize + (img.placed_row + scroll_off as isize) * (self.cell_h as isize);
             self.blit_rgba_lanczos(
@@ -653,26 +731,36 @@ impl Renderer {
 
         // 4. Render sv side overlay panel (when open)
         self.sv_rendered_lines.clear();
-        if let Some(payload) = panel.active() {
-            self.draw_sv_overlay(w, h, cfg, &palette, panel, payload, selection);
+        let blur_radius = ((cfg.window.blur_radius as f32) * self.scale_factor).round() as usize;
+        if panel.is_open() {
+            let max_scroll = self.draw_sv_overlay(w, h, cfg, &palette, panel, selection, blur_radius);
+            panel.set_max_scroll_line(max_scroll);
         }
 
         // 4a. Render left Folder Tree drawer (Ctrl+Super+D)
         self.dir_tree_row_rects.clear();
         self.dir_tree_panel_w = 0;
         if dir_tree.is_open() {
-            self.draw_dir_tree_overlay(w, h, &palette, dir_tree);
+            self.draw_dir_tree_overlay(w, h, &palette, dir_tree, blur_radius);
         }
 
         // 4b. Render floating scrollback search bar (Ctrl+Shift+F)
         if let Some(search_state) = search {
-            self.draw_search_overlay(w, h, &palette, search_state);
+            self.draw_search_overlay(w, h, &palette, search_state, blur_radius);
         }
 
         // 4c. Render interactive Clipboard History overlay (Ctrl+Super+V)
         self.clipboard_row_rects.clear();
         if clipboard.is_open() {
-            self.draw_clipboard_overlay(w, h, &palette, clipboard);
+            self.draw_clipboard_overlay(w, h, &palette, clipboard, blur_radius);
+        }
+
+        // 4d. Apply anti-aliased window rounded corners when configured and alpha-capable
+        if cfg.window.border_radius > 0
+            && self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied
+        {
+            let radius_px = (cfg.window.border_radius as f32) * self.scale_factor;
+            apply_window_border_radius(&mut self.fb_pixels, w, h, radius_px);
         }
 
         // 5. Upload framebuffer to GPU texture and draw fullscreen triangle
@@ -696,8 +784,16 @@ impl Renderer {
             },
         );
 
-        let Ok(frame) = self.surface.get_current_texture() else {
-            return;
+        let frame = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.surface_config);
+                match self.surface.get_current_texture() {
+                    Ok(f) => f,
+                    Err(_) => return,
+                }
+            }
+            Err(_) => return,
         };
         let view = frame
             .texture
@@ -820,9 +916,12 @@ impl Renderer {
         cfg: &SvelaConfig,
         palette: &ThemePalette,
         panel: &SidePreviewPanel,
-        payload: &PreviewPayload,
         selection: Option<TextSelection>,
-    ) {
+        blur_radius: usize,
+    ) -> usize {
+        let Some(payload) = panel.active() else {
+            return 0;
+        };
         let panel_w = ((w as f32) * (panel.width_pct() / 100.0)).round() as usize;
         let panel_x = w.saturating_sub(panel_w);
 
@@ -830,8 +929,13 @@ impl Renderer {
             fill_rect(&mut self.fb_pixels, w, h, 0, 0, panel_x, h, [4, 7, 13], 105);
         }
 
+        if blur_radius > 0 && panel_w > 4 {
+            blur_region(&mut self.fb_pixels, w, h, panel_x, 0, panel_w, h, blur_radius);
+        }
+
         // Panel background and left accent border
-        fill_rect(&mut self.fb_pixels, w, h, panel_x, 0, panel_w, h, palette.panel_bg, 245);
+        let panel_alpha = if blur_radius > 0 { 222 } else { 245 };
+        fill_rect(&mut self.fb_pixels, w, h, panel_x, 0, panel_w, h, palette.panel_bg, panel_alpha);
         fill_rect(&mut self.fb_pixels, w, h, panel_x, 0, 2, h, palette.accent, 180);
 
         let header_h = (self.cell_h + 18).max(36);
@@ -886,6 +990,7 @@ impl Renderer {
         let body_y = header_h + 12;
         let body_w = panel_w.saturating_sub(28);
         let body_h = h.saturating_sub(body_y + 16);
+        let mut max_scroll_line = 0usize;
 
         match payload {
             PreviewPayload::Text {
@@ -903,7 +1008,14 @@ impl Renderer {
                         w: body_w,
                         h: body_h,
                     };
-                    self.draw_markdown_body(rect, palette, lines, panel.scroll_line(), panel.word_wrap());
+                    max_scroll_line = self.draw_markdown_body(
+                        rect,
+                        palette,
+                        lines,
+                        panel.content_version(),
+                        panel.scroll_line(),
+                        panel.word_wrap(),
+                    );
                 } else {
                     let gutter_chars = 5;
                     let max_text_chars = (body_w / self.cell_w.max(1)).saturating_sub(gutter_chars + 1).max(8);
@@ -924,7 +1036,8 @@ impl Renderer {
                     }
 
                     let max_visible = (body_h / self.cell_h.max(1)).max(1);
-                    let start = panel.scroll_line().min(visual_rows.len().saturating_sub(1));
+                    max_scroll_line = visual_rows.len().saturating_sub(max_visible);
+                    let start = panel.scroll_line().min(max_scroll_line);
                     let text_max_w = body_w.saturating_sub((gutter_chars + 1) * self.cell_w);
                     for (row_i, (lineno, text)) in visual_rows.iter().skip(start).take(max_visible).enumerate() {
                         let y = body_y + row_i * self.cell_h;
@@ -957,51 +1070,6 @@ impl Renderer {
                             x += self.cell_w;
                         }
                         self.sv_rendered_lines.push(rendered);
-                    }
-                }
-
-                // Draw selection highlight overlay over selected character bounds in sv panel
-                if let Some(sel) = selection {
-                    if sel.target == SelectionTarget::SvPanel && !self.sv_rendered_lines.is_empty() {
-                        let (start, end) = sel.ordered();
-                        let last_row = end.row.min(self.sv_rendered_lines.len().saturating_sub(1));
-                        if start.row <= last_row {
-                            for r in start.row..=last_row {
-                                let line = &self.sv_rendered_lines[r];
-                                if line.char_bounds.is_empty() {
-                                    continue;
-                                }
-                                let c0 = if r == start.row {
-                                    start.col.min(line.char_bounds.len().saturating_sub(1))
-                                } else {
-                                    0
-                                };
-                                let c1 = if r == last_row {
-                                    end.col.min(line.char_bounds.len().saturating_sub(1))
-                                } else {
-                                    line.char_bounds.len().saturating_sub(1)
-                                };
-                                if c0 <= c1 {
-                                    let x0 = line.char_bounds[c0].0;
-                                    let x1 = line.char_bounds[c1].1;
-                                    let sel_w = x1.saturating_sub(x0);
-                                    let sel_h = line.y_end.saturating_sub(line.y_start);
-                                    if sel_w > 0 && sel_h > 0 {
-                                        fill_rect(
-                                            &mut self.fb_pixels,
-                                            w,
-                                            h,
-                                            x0,
-                                            line.y_start,
-                                            sel_w,
-                                            sel_h,
-                                            palette.accent,
-                                            90,
-                                        );
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1059,23 +1127,63 @@ impl Renderer {
                         );
                         let start_y = body_y + self.cell_h + 6;
                         let max_visible = (body_h.saturating_sub(self.cell_h + 6) / self.cell_h.max(1)).max(1);
-                        let start = panel.scroll_line().min(source_lines.len().saturating_sub(1));
+                        max_scroll_line = source_lines.len().saturating_sub(max_visible);
+                        let start = panel.scroll_line().min(max_scroll_line);
                         for (row_i, line) in source_lines.iter().skip(start).take(max_visible).enumerate() {
                             let y = start_y + row_i * self.cell_h;
-                            self.draw_text_line(w, h, body_x, y, line, palette.fg, body_w);
+                            let mut rendered = SvRenderedLine {
+                                y_start: y,
+                                y_end: y + self.cell_h,
+                                text: String::new(),
+                                char_bounds: Vec::new(),
+                            };
+                            let mut x = body_x;
+                            let limit = body_x.saturating_add(body_w);
+                            for ch in line.chars() {
+                                if x + self.cell_w > limit {
+                                    break;
+                                }
+                                if ch != ' ' {
+                                    self.draw_char(w, h, x, y, ch, palette.fg);
+                                }
+                                rendered.text.push(ch);
+                                rendered.char_bounds.push((x, x + self.cell_w));
+                                x += self.cell_w;
+                            }
+                            self.sv_rendered_lines.push(rendered);
                         }
                     }
                 } else {
                     let gutter_chars = 5;
                     let max_visible = (body_h / self.cell_h.max(1)).max(1);
-                    let start = panel.scroll_line().min(source_lines.len().saturating_sub(1));
+                    max_scroll_line = source_lines.len().saturating_sub(max_visible);
+                    let start = panel.scroll_line().min(max_scroll_line);
                     let text_max_w = body_w.saturating_sub((gutter_chars + 1) * self.cell_w);
                     for (row_i, line) in source_lines.iter().skip(start).take(max_visible).enumerate() {
                         let y = body_y + row_i * self.cell_h;
                         let num = format!("{:>4}", start + row_i + 1);
                         self.draw_text_line(w, h, body_x, y, &num, palette.muted, gutter_chars * self.cell_w);
                         let text_x = body_x + (gutter_chars + 1) * self.cell_w;
-                        self.draw_text_line(w, h, text_x, y, line, palette.fg, text_max_w);
+                        let mut rendered = SvRenderedLine {
+                            y_start: y,
+                            y_end: y + self.cell_h,
+                            text: String::new(),
+                            char_bounds: Vec::new(),
+                        };
+                        let mut x = text_x;
+                        let limit = text_x.saturating_add(text_max_w);
+                        for ch in line.chars() {
+                            if x + self.cell_w > limit {
+                                break;
+                            }
+                            if ch != ' ' {
+                                self.draw_char(w, h, x, y, ch, palette.fg);
+                            }
+                            rendered.text.push(ch);
+                            rendered.char_bounds.push((x, x + self.cell_w));
+                            x += self.cell_w;
+                        }
+                        self.sv_rendered_lines.push(rendered);
                     }
                 }
             }
@@ -1109,6 +1217,58 @@ impl Renderer {
                 }
             }
         }
+
+        // Draw selection highlight overlay over selected character bounds in sv panel
+        if let Some(sel) = selection {
+            if sel.target == SelectionTarget::SvPanel && !self.sv_rendered_lines.is_empty() {
+                let (start, end) = sel.ordered();
+                let last_row = end.row.min(self.sv_rendered_lines.len().saturating_sub(1));
+                if start.row <= last_row {
+                    for (r, line) in self
+                        .sv_rendered_lines
+                        .iter()
+                        .enumerate()
+                        .take(last_row + 1)
+                        .skip(start.row)
+                    {
+                        if line.char_bounds.is_empty() {
+                            continue;
+                        }
+                        let c0 = if r == start.row {
+                            start.col.min(line.char_bounds.len().saturating_sub(1))
+                        } else {
+                            0
+                        };
+                        let c1 = if r == last_row {
+                            end.col.min(line.char_bounds.len().saturating_sub(1))
+                        } else {
+                            line.char_bounds.len().saturating_sub(1)
+                        };
+                        if c0 <= c1 {
+                            let x0 = line.char_bounds[c0].0;
+                            let x1 = line.char_bounds[c1].1;
+                            let sel_w = x1.saturating_sub(x0);
+                            let sel_h = line.y_end.saturating_sub(line.y_start);
+                            if sel_w > 0 && sel_h > 0 {
+                                fill_rect(
+                                    &mut self.fb_pixels,
+                                    w,
+                                    h,
+                                    x0,
+                                    line.y_start,
+                                    sel_w,
+                                    sel_h,
+                                    palette.accent,
+                                    90,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        max_scroll_line
     }
 
     fn draw_search_overlay(
@@ -1117,13 +1277,19 @@ impl Renderer {
         h: usize,
         palette: &ThemePalette,
         search: SearchOverlayState<'_>,
+        blur_radius: usize,
     ) {
         let bar_w = 380usize.min(w.saturating_sub(24));
         let bar_h = (self.cell_h + 14).max(32);
         let bar_x = w.saturating_sub(bar_w + 14);
         let bar_y = 12usize;
 
-        fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y, bar_w, bar_h, palette.panel_bg, 248);
+        if blur_radius > 0 && bar_w > 4 {
+            blur_region(&mut self.fb_pixels, w, h, bar_x, bar_y, bar_w, bar_h, blur_radius.min(12));
+        }
+
+        let bar_alpha = if blur_radius > 0 { 226 } else { 248 };
+        fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y, bar_w, bar_h, palette.panel_bg, bar_alpha);
         fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y, bar_w, 2, palette.accent, 240);
         fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y + bar_h.saturating_sub(1), bar_w, 1, palette.border, 255);
         fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y, 1, bar_h, palette.border, 255);
@@ -1162,6 +1328,7 @@ impl Renderer {
         h: usize,
         palette: &ThemePalette,
         clipboard: &ClipboardManager,
+        blur_radius: usize,
     ) {
         fill_rect(&mut self.fb_pixels, w, h, 0, 0, w, h, [4, 7, 13], 150);
 
@@ -1170,7 +1337,12 @@ impl Renderer {
         let modal_x = (w.saturating_sub(modal_w)) / 2;
         let modal_y = (h.saturating_sub(modal_h)) / 2;
 
-        fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, modal_w, modal_h, palette.panel_bg, 250);
+        if blur_radius > 0 && modal_w > 4 {
+            blur_region(&mut self.fb_pixels, w, h, modal_x, modal_y, modal_w, modal_h, blur_radius);
+        }
+
+        let modal_alpha = if blur_radius > 0 { 228 } else { 250 };
+        fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, modal_w, modal_h, palette.panel_bg, modal_alpha);
         fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, modal_w, 2, palette.accent, 235);
         fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y + modal_h.saturating_sub(1), modal_w, 1, palette.border, 255);
         fill_rect(&mut self.fb_pixels, w, h, modal_x, modal_y, 1, modal_h, palette.border, 255);
@@ -1322,7 +1494,7 @@ impl Renderer {
             h,
             modal_x + 14,
             footer_y + 7,
-            "Type to filter · ↑/↓ select · Enter paste · Tab pin · Del remove · ESC",
+            "Type filter · ↑/↓ · Enter / Alt+1-9 paste · Tab pin · Del · ESC",
             palette.muted,
             modal_w.saturating_sub(28),
         );
@@ -1334,12 +1506,18 @@ impl Renderer {
         h: usize,
         palette: &ThemePalette,
         dir_tree: &DirTreePanel,
+        blur_radius: usize,
     ) {
         let panel_w = (dir_tree.panel_width(w as f32).round() as usize).min(w);
         self.dir_tree_panel_w = panel_w;
 
+        if blur_radius > 0 && panel_w > 4 {
+            blur_region(&mut self.fb_pixels, w, h, 0, 0, panel_w, h, blur_radius);
+        }
+
         // Drawer surface and crisp right accent border
-        fill_rect(&mut self.fb_pixels, w, h, 0, 0, panel_w, h, palette.panel_bg, 248);
+        let drawer_alpha = if blur_radius > 0 { 224 } else { 248 };
+        fill_rect(&mut self.fb_pixels, w, h, 0, 0, panel_w, h, palette.panel_bg, drawer_alpha);
         fill_rect(
             &mut self.fb_pixels,
             w,
@@ -1527,22 +1705,34 @@ impl Renderer {
         rect: PanelRect,
         palette: &ThemePalette,
         lines: &[String],
+        content_version: u64,
         scroll_line: usize,
         word_wrap: bool,
-    ) {
-        let rows = build_md_visual_rows(
-            lines,
+    ) -> usize {
+        let cache_key = (
+            content_version,
             rect.w,
-            self.font_px,
-            self.cell_w.max(1),
-            self.cell_h.max(1),
+            (self.font_px * 10.0).round() as u32,
             word_wrap,
-            |ch, px| self.measure_char_advance(ch, px),
         );
-        if rows.is_empty() {
-            return;
+        if self.md_cache_key != Some(cache_key) {
+            self.md_cache_rows = build_md_visual_rows(
+                lines,
+                rect.w,
+                self.font_px,
+                self.cell_w.max(1),
+                self.cell_h.max(1),
+                word_wrap,
+                |ch, px| self.measure_char_advance(ch, px),
+            );
+            self.md_cache_key = Some(cache_key);
         }
-        let start = scroll_line.min(rows.len().saturating_sub(1));
+        if self.md_cache_rows.is_empty() {
+            return 0;
+        }
+        let rows = std::mem::take(&mut self.md_cache_rows);
+        let max_scroll = rows.len().saturating_sub(1);
+        let start = scroll_line.min(max_scroll);
         let mut y = rect.y;
         let max_y = rect.y.saturating_add(rect.h);
 
@@ -1677,6 +1867,8 @@ impl Renderer {
             }
             y += row_h;
         }
+        self.md_cache_rows = rows;
+        max_scroll
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1801,8 +1993,11 @@ impl Renderer {
             return space_adv;
         }
 
-        let key = (ch, (style.px * 10.0).round() as u32);
+        let key = (ch, (style.px * 10.0).round() as u32, false);
         if !self.glyph_cache.contains_key(&key) {
+            if self.glyph_cache.len() >= MAX_GLYPH_CACHE_ENTRIES {
+                self.glyph_cache.clear();
+            }
             if let Some(font_idx) = self.resolve_font_for_char(ch) {
                 let font = &self.fonts[font_idx];
                 let raster = font.rasterize(ch, style.px);
@@ -1844,6 +2039,7 @@ impl Renderer {
         space_adv
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_line(
         &mut self,
         fb_w: usize,
@@ -1943,8 +2139,11 @@ impl Renderer {
             return;
         }
 
-        let key = (ch, (self.font_px * 10.0) as u32);
+        let key = (ch, (self.font_px * 10.0).round() as u32, true);
         if !self.glyph_cache.contains_key(&key) {
+            if self.glyph_cache.len() >= MAX_GLYPH_CACHE_ENTRIES {
+                self.glyph_cache.clear();
+            }
             if let Some(font_idx) = self.resolve_font_for_char(ch) {
                 let font = &self.fonts[font_idx];
                 let mut px = self.font_px;
@@ -2359,18 +2558,25 @@ fn blend_pixel(fb: &mut [u8], fb_w: usize, x: usize, y: usize, color: [u8; 3], a
     if idx + 3 >= fb.len() {
         return;
     }
-    let a = alpha as f32 / 255.0;
-    let inv = 1.0 - a;
-    let sr = color[0] as f32 * a;
-    let sg = color[1] as f32 * a;
-    let sb = color[2] as f32 * a;
-
-    fb[idx] = (sr + fb[idx] as f32 * inv).min(255.0) as u8;
-    fb[idx + 1] = (sg + fb[idx + 1] as f32 * inv).min(255.0) as u8;
-    fb[idx + 2] = (sb + fb[idx + 2] as f32 * inv).min(255.0) as u8;
-    fb[idx + 3] = ((a + (fb[idx + 3] as f32 / 255.0) * inv) * 255.0).min(255.0) as u8;
+    if alpha == 255 {
+        fb[idx] = color[0];
+        fb[idx + 1] = color[1];
+        fb[idx + 2] = color[2];
+        fb[idx + 3] = 255;
+        return;
+    }
+    if alpha == 0 {
+        return;
+    }
+    let a = alpha as u16;
+    let inv = 255 - a;
+    fb[idx] = ((color[0] as u16 * a + fb[idx] as u16 * inv + 127) / 255) as u8;
+    fb[idx + 1] = ((color[1] as u16 * a + fb[idx + 1] as u16 * inv + 127) / 255) as u8;
+    fb[idx + 2] = ((color[2] as u16 * a + fb[idx + 2] as u16 * inv + 127) / 255) as u8;
+    fb[idx + 3] = (a + (fb[idx + 3] as u16 * inv + 127) / 255).min(255) as u8;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_rect(
     fb: &mut [u8],
     fb_w: usize,
@@ -2384,9 +2590,187 @@ fn fill_rect(
 ) {
     let x_end = (x + w).min(fb_w);
     let y_end = (y + h).min(fb_h);
+    if alpha == 255 {
+        let px = [color[0], color[1], color[2], 255];
+        for yy in y..y_end {
+            let row_start = (yy * fb_w + x) * 4;
+            let row_end = (yy * fb_w + x_end) * 4;
+            if row_end <= fb.len() {
+                for slot in fb[row_start..row_end].as_chunks_mut::<4>().0 {
+                    *slot = px;
+                }
+            }
+        }
+        return;
+    }
     for yy in y..y_end {
         for xx in x..x_end {
             blend_pixel(fb, fb_w, xx, yy, color, alpha);
+        }
+    }
+}
+
+/// Fast 2-pass separable sliding-window box blur on a framebuffer region for frosted-glass overlays.
+#[allow(clippy::too_many_arguments)]
+fn blur_region(
+    fb: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    rx: usize,
+    ry: usize,
+    rw: usize,
+    rh: usize,
+    radius: usize,
+) {
+    let r = radius.clamp(1, 24);
+    let x0 = rx.min(fb_w);
+    let y0 = ry.min(fb_h);
+    let x1 = (rx + rw).min(fb_w);
+    let y1 = (ry + rh).min(fb_h);
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    if w < 2 || h < 2 {
+        return;
+    }
+
+    let mut tmp = vec![0u8; w * h * 4];
+    let mut scratch = vec![0u8; w * h * 4];
+
+    for yy in 0..h {
+        let src_off = ((y0 + yy) * fb_w + x0) * 4;
+        let dst_off = yy * w * 4;
+        tmp[dst_off..dst_off + w * 4].copy_from_slice(&fb[src_off..src_off + w * 4]);
+    }
+
+    let win = (2 * r + 1) as u32;
+    for _pass in 0..2 {
+        // Horizontal pass: tmp -> scratch
+        for yy in 0..h {
+            let row = yy * w;
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            let mut sa = 0u32;
+            for dx in -(r as isize)..=(r as isize) {
+                let cx = dx.clamp(0, (w - 1) as isize) as usize;
+                let idx = (row + cx) * 4;
+                sr += tmp[idx] as u32;
+                sg += tmp[idx + 1] as u32;
+                sb += tmp[idx + 2] as u32;
+                sa += tmp[idx + 3] as u32;
+            }
+            for xx in 0..w {
+                let dst = (row + xx) * 4;
+                scratch[dst] = (sr / win) as u8;
+                scratch[dst + 1] = (sg / win) as u8;
+                scratch[dst + 2] = (sb / win) as u8;
+                scratch[dst + 3] = (sa / win) as u8;
+
+                let rem_x = (xx as isize - r as isize).clamp(0, (w - 1) as isize) as usize;
+                let add_x = (xx + r + 1).min(w - 1);
+                let rem_i = (row + rem_x) * 4;
+                let add_i = (row + add_x) * 4;
+                sr = sr + tmp[add_i] as u32 - tmp[rem_i] as u32;
+                sg = sg + tmp[add_i + 1] as u32 - tmp[rem_i + 1] as u32;
+                sb = sb + tmp[add_i + 2] as u32 - tmp[rem_i + 2] as u32;
+                sa = sa + tmp[add_i + 3] as u32 - tmp[rem_i + 3] as u32;
+            }
+        }
+
+        // Vertical pass: scratch -> tmp
+        for xx in 0..w {
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            let mut sa = 0u32;
+            for dy in -(r as isize)..=(r as isize) {
+                let cy = dy.clamp(0, (h - 1) as isize) as usize;
+                let idx = (cy * w + xx) * 4;
+                sr += scratch[idx] as u32;
+                sg += scratch[idx + 1] as u32;
+                sb += scratch[idx + 2] as u32;
+                sa += scratch[idx + 3] as u32;
+            }
+            for yy in 0..h {
+                let dst = (yy * w + xx) * 4;
+                tmp[dst] = (sr / win) as u8;
+                tmp[dst + 1] = (sg / win) as u8;
+                tmp[dst + 2] = (sb / win) as u8;
+                tmp[dst + 3] = (sa / win) as u8;
+
+                let rem_y = (yy as isize - r as isize).clamp(0, (h - 1) as isize) as usize;
+                let add_y = (yy + r + 1).min(h - 1);
+                let rem_i = (rem_y * w + xx) * 4;
+                let add_i = (add_y * w + xx) * 4;
+                sr = sr + scratch[add_i] as u32 - scratch[rem_i] as u32;
+                sg = sg + scratch[add_i + 1] as u32 - scratch[rem_i + 1] as u32;
+                sb = sb + scratch[add_i + 2] as u32 - scratch[rem_i + 2] as u32;
+                sa = sa + scratch[add_i + 3] as u32 - scratch[rem_i + 3] as u32;
+            }
+        }
+    }
+
+    for yy in 0..h {
+        let src_off = yy * w * 4;
+        let dst_off = ((y0 + yy) * fb_w + x0) * 4;
+        fb[dst_off..dst_off + w * 4].copy_from_slice(&tmp[src_off..src_off + w * 4]);
+    }
+}
+
+/// Anti-aliased rounded corners mask applied to the 4 window corners (premultiplied RGBA).
+fn apply_window_border_radius(fb: &mut [u8], w: usize, h: usize, radius: f32) {
+    let max_r = (w.min(h) as f32) * 0.5;
+    let r = radius.min(max_r);
+    if r <= 0.5 {
+        return;
+    }
+    let ri = r.ceil() as usize;
+    let corners = [
+        (0usize, 0usize, r, r),
+        (w.saturating_sub(ri), 0usize, (w as f32) - r, r),
+        (0usize, h.saturating_sub(ri), r, (h as f32) - r),
+        (
+            w.saturating_sub(ri),
+            h.saturating_sub(ri),
+            (w as f32) - r,
+            (h as f32) - r,
+        ),
+    ];
+
+    for (x0, y0, cx, cy) in corners {
+        let x1 = (x0 + ri).min(w);
+        let y1 = (y0 + ri).min(h);
+        for yy in y0..y1 {
+            let dy = (yy as f32 + 0.5) - cy;
+            let outside_y = (y0 == 0 && dy < 0.0) || (y0 > 0 && dy > 0.0);
+            if !outside_y {
+                continue;
+            }
+            for xx in x0..x1 {
+                let dx = (xx as f32 + 0.5) - cx;
+                let outside_x = (x0 == 0 && dx < 0.0) || (x0 > 0 && dx > 0.0);
+                if !outside_x {
+                    continue;
+                }
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (r - dist + 0.5).clamp(0.0, 1.0);
+                if cov < 1.0 {
+                    let idx = (yy * w + xx) * 4;
+                    if idx + 3 < fb.len() {
+                        if cov <= 0.0 {
+                            fb[idx] = 0;
+                            fb[idx + 1] = 0;
+                            fb[idx + 2] = 0;
+                            fb[idx + 3] = 0;
+                        } else {
+                            fb[idx] = ((fb[idx] as f32) * cov).round() as u8;
+                            fb[idx + 1] = ((fb[idx + 1] as f32) * cov).round() as u8;
+                            fb[idx + 2] = ((fb[idx + 2] as f32) * cov).round() as u8;
+                            fb[idx + 3] = ((fb[idx + 3] as f32) * cov).round() as u8;
+                        }
+                    }
+                }
+            }
         }
     }
 }
