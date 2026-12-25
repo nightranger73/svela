@@ -2,7 +2,8 @@ use crate::clipboard::{ClipboardManager, GridPoint, SelectionTarget, TextSelecti
 use crate::config::{SvelaConfig, ThemePalette};
 use crate::dir_tree::DirTreePanel;
 use crate::kitty::KittyDirectStore;
-use crate::sv_panel::{PreviewPayload, SidePreviewPanel, SV_CACHE_ID_BASE};
+use crate::sv_panel::{format_size_human, PreviewPayload, SidePreviewPanel, SV_CACHE_ID_BASE};
+use crate::syntax::{diff_line_kind, highlight_line, DiffLineKind, SyntaxLang};
 use crate::term::{CursorShape, ScreenHint, TerminalGrid, UnderlineStyle};
 use anyhow::Result;
 use fontdue::{Font, FontSettings, Metrics};
@@ -106,6 +107,7 @@ pub struct Renderer {
     baseline: usize,
     font_px: f32,
     sv_rendered_lines: Vec<SvRenderedLine>,
+    sv_link_rects: Vec<(usize, usize, usize, usize, String)>,
     clipboard_row_rects: Vec<(usize, usize, usize, usize, usize)>,
     dir_tree_row_rects: Vec<(usize, usize, usize, usize, usize, usize)>,
     dir_tree_panel_w: usize,
@@ -285,6 +287,7 @@ impl Renderer {
             baseline,
             font_px,
             sv_rendered_lines: Vec::new(),
+            sv_link_rects: Vec::new(),
             clipboard_row_rects: Vec::new(),
             dir_tree_row_rects: Vec::new(),
             dir_tree_panel_w: 0,
@@ -416,6 +419,20 @@ impl Renderer {
         let first_y = self.sv_rendered_lines[0].y_start;
         let last_y = self.sv_rendered_lines[self.sv_rendered_lines.len() - 1].y_end;
         uy >= first_y && uy <= last_y
+    }
+
+    pub fn hit_test_sv_link(&self, mx: f64, my: f64) -> Option<&str> {
+        if mx < 0.0 || my < 0.0 {
+            return None;
+        }
+        let ux = mx.round() as usize;
+        let uy = my.round() as usize;
+        for (x, y, w, h, url) in &self.sv_link_rects {
+            if ux >= *x && ux < x + w && uy >= *y && uy < y + h {
+                return Some(url.as_str());
+            }
+        }
+        None
     }
 
     pub fn hit_test_sv_panel(&self, mx: f64, my: f64) -> Option<GridPoint> {
@@ -769,6 +786,7 @@ impl Renderer {
 
         // 4. Render sv side overlay panel (when open)
         self.sv_rendered_lines.clear();
+        self.sv_link_rects.clear();
         let blur_radius = ((cfg.window.blur_radius as f32) * self.scale_factor).round() as usize;
         if panel.is_open() {
             let max_scroll = self.draw_sv_overlay(w, h, cfg, &palette, panel, selection, blur_radius);
@@ -951,6 +969,98 @@ impl Renderer {
         }
     }
 
+    /// Renders an RGBA image centered inside a viewport rect with zoom, pan, and strict clipping.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_rgba_viewport(
+        &mut self,
+        cache_id: u64,
+        fb_w: usize,
+        fb_h: usize,
+        src: &[u8],
+        src_w: usize,
+        src_h: usize,
+        view_x: usize,
+        view_y: usize,
+        view_w: usize,
+        view_h: usize,
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+    ) {
+        if src_w == 0 || src_h == 0 || view_w == 0 || view_h == 0 {
+            return;
+        }
+        let fit_scale = (view_w as f32 / src_w as f32)
+            .min(view_h as f32 / src_h as f32)
+            .min(1.0);
+        let scale = (fit_scale * zoom.clamp(0.25, 8.0)).clamp(0.05, 8.0);
+        let out_w = ((src_w as f32 * scale).round() as usize).clamp(1, 4096);
+        let out_h = ((src_h as f32 * scale).round() as usize).clamp(1, 4096);
+
+        let key = (cache_id, out_w, out_h);
+        if !self.scaled_image_cache.contains_key(&key) {
+            if cache_id >= SV_CACHE_ID_BASE {
+                self.scaled_image_cache
+                    .retain(|(id, _, _), _| *id < SV_CACHE_ID_BASE || *id == cache_id);
+            }
+            if self.scaled_image_cache.len() > 24 {
+                self.scaled_image_cache.clear();
+            }
+            let resized = if out_w == src_w && out_h == src_h {
+                src.to_vec()
+            } else if let Some(img) = RgbaImage::from_raw(src_w as u32, src_h as u32, src.to_vec()) {
+                let filter = if (zoom - 1.0).abs() > 0.05 {
+                    FilterType::Triangle
+                } else {
+                    FilterType::Lanczos3
+                };
+                image::imageops::resize(&img, out_w as u32, out_h as u32, filter).into_raw()
+            } else {
+                src.to_vec()
+            };
+            self.scaled_image_cache.insert(key, resized);
+        }
+
+        let Some(pixels) = self.scaled_image_cache.get(&key) else {
+            return;
+        };
+
+        let dst_x = view_x as isize + ((view_w as isize - out_w as isize) / 2) + pan_x.round() as isize;
+        let dst_y = view_y as isize + ((view_h as isize - out_h as isize) / 2) + pan_y.round() as isize;
+        let clip_x0 = view_x as isize;
+        let clip_y0 = view_y as isize;
+        let clip_x1 = (view_x + view_w).min(fb_w) as isize;
+        let clip_y1 = (view_y + view_h).min(fb_h) as isize;
+
+        let oy_start = (clip_y0 - dst_y).max(0) as usize;
+        let oy_end = (clip_y1 - dst_y).clamp(0, out_h as isize) as usize;
+        let ox_start = (clip_x0 - dst_x).max(0) as usize;
+        let ox_end = (clip_x1 - dst_x).clamp(0, out_w as isize) as usize;
+
+        for oy in oy_start..oy_end {
+            let dy = (dst_y + oy as isize) as usize;
+            for ox in ox_start..ox_end {
+                let dx = (dst_x + ox as isize) as usize;
+                let s_idx = (oy * out_w + ox) * 4;
+                if s_idx + 3 >= pixels.len() {
+                    continue;
+                }
+                let a = pixels[s_idx + 3];
+                if a == 0 {
+                    continue;
+                }
+                blend_pixel(
+                    &mut self.fb_pixels,
+                    fb_w,
+                    dx,
+                    dy,
+                    [pixels[s_idx], pixels[s_idx + 1], pixels[s_idx + 2]],
+                    a,
+                );
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_sv_overlay(
         &mut self,
@@ -983,32 +1093,68 @@ impl Renderer {
 
         let header_h = (self.cell_h + 18).max(36);
         let watch_tag = if panel.is_watching() { " [WATCH]" } else { "" };
+        let follow_tag = if panel.is_tail_follow() { " [FOLLOW]" } else { "" };
         let sibling_tag = panel
             .sibling_position()
             .map(|(cur, total)| format!("  [{cur}/{total} · ←/→]"))
             .unwrap_or_default();
         let title = match payload {
-            PreviewPayload::Text { path, is_markdown, .. } => {
+            PreviewPayload::Text {
+                path,
+                is_markdown,
+                lang,
+                ..
+            } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                let lang_tag = if *is_markdown && panel.render_markdown() {
+                    String::new()
+                } else if *lang == SyntaxLang::Diff {
+                    " [Diff · n/p]".to_string()
+                } else {
+                    lang.label().map(|l| format!(" [{l}]")).unwrap_or_default()
+                };
                 if *is_markdown {
                     format!(
-                        "{name}{watch_tag}{sibling_tag}  |  {} (Alt+M)  |  Wrap: {} (Alt+W)  |  ESC",
+                        "{name}{lang_tag}{watch_tag}{follow_tag}{sibling_tag}  |  {} (Alt+M)  |  Wrap: {} (Alt+W)  |  / · e · ESC",
                         if panel.render_markdown() { "Markdown" } else { "Source" },
                         if panel.word_wrap() { "On" } else { "Off" }
                     )
                 } else {
                     format!(
-                        "{name}{watch_tag}{sibling_tag}  |  Wrap: {} (Alt+W)  |  ESC",
+                        "{name}{lang_tag}{watch_tag}{follow_tag}{sibling_tag}  |  Wrap: {} (Alt+W)  |  / · g/G · F · e · ESC",
                         if panel.word_wrap() { "On" } else { "Off" }
                     )
                 }
             }
-            PreviewPayload::Image { path, width, height, .. } => format!(
-                "{} ({}x{}){watch_tag}{sibling_tag}  |  ESC",
+            PreviewPayload::Image {
+                path,
+                width,
+                height,
+                format_label,
+                ..
+            } => format!(
+                "{} ({}×{} {format_label}){watch_tag}{sibling_tag}  |  ESC",
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("image"),
                 width,
                 height
             ),
+            PreviewPayload::Pdf {
+                path,
+                page_count,
+                current_page,
+                page_raster,
+                ..
+            } => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("document.pdf");
+                if page_raster.is_some() {
+                    format!(
+                        "{name} [Page {current_page}/{page_count} · ←/→]{watch_tag}  |  {} (Alt+M)  |  ESC",
+                        if panel.render_markdown() { "Visual" } else { "Markdown" }
+                    )
+                } else {
+                    format!("{name} (PDF Text){watch_tag}  |  / · ESC")
+                }
+            }
             PreviewPayload::Svg { path, raster, .. } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image.svg");
                 if raster.is_some() {
@@ -1029,16 +1175,28 @@ impl Renderer {
         self.draw_text_line(w, h, panel_x + 14, 10, &title, palette.accent, panel_w.saturating_sub(28));
         fill_rect(&mut self.fb_pixels, w, h, panel_x, header_h, panel_w, 1, palette.border, 255);
 
+        let has_search_bar = panel.is_search_open() || !panel.search_query().is_empty();
+        let has_visual_footer = matches!(payload, PreviewPayload::Image { .. })
+            || matches!(payload, PreviewPayload::Pdf { page_raster: Some(_), .. } if panel.render_markdown())
+            || matches!(payload, PreviewPayload::Svg { raster: Some(_), .. } if panel.render_markdown());
+        let footer_h = if has_search_bar || has_visual_footer {
+            (self.cell_h + 14).max(30)
+        } else {
+            0
+        };
+
         let body_x = panel_x + 14;
         let body_y = header_h + 12;
         let body_w = panel_w.saturating_sub(28);
-        let body_h = h.saturating_sub(body_y + 16);
+        let body_h = h.saturating_sub(body_y + footer_h + 14);
         let mut max_scroll_line = 0usize;
 
         match payload {
             PreviewPayload::Text {
                 lines,
+                raw_lines,
                 is_markdown,
+                lang,
                 highlight_line,
                 ..
             } => {
@@ -1060,21 +1218,27 @@ impl Renderer {
                         panel.word_wrap(),
                     );
                 } else {
+                    let active_lines: &[String] = if *is_markdown && !panel.render_markdown() {
+                        raw_lines.as_deref().unwrap_or(lines.as_slice())
+                    } else {
+                        lines.as_slice()
+                    };
                     let gutter_chars = 5;
                     let max_text_chars = (body_w / self.cell_w.max(1)).saturating_sub(gutter_chars + 1).max(8);
-                    let mut visual_rows: Vec<(Option<usize>, String)> = Vec::new();
+                    let mut visual_rows: Vec<(usize, Option<usize>, String)> = Vec::new();
 
-                    for (idx, line) in lines.iter().enumerate() {
+                    for (idx, line) in active_lines.iter().enumerate() {
                         if panel.word_wrap() && line.chars().count() > max_text_chars {
                             let chars: Vec<char> = line.chars().collect();
                             for (chunk_i, chunk) in chars.chunks(max_text_chars).enumerate() {
                                 visual_rows.push((
+                                    idx,
                                     if chunk_i == 0 { Some(idx + 1) } else { None },
                                     chunk.iter().collect(),
                                 ));
                             }
                         } else {
-                            visual_rows.push((Some(idx + 1), line.clone()));
+                            visual_rows.push((idx, Some(idx + 1), line.clone()));
                         }
                     }
 
@@ -1082,8 +1246,35 @@ impl Renderer {
                     max_scroll_line = visual_rows.len().saturating_sub(max_visible);
                     let start = panel.scroll_line().min(max_scroll_line);
                     let text_max_w = body_w.saturating_sub((gutter_chars + 1) * self.cell_w);
-                    for (row_i, (lineno, text)) in visual_rows.iter().skip(start).take(max_visible).enumerate() {
+                    let search_matches = panel.search_matches();
+                    let active_match_line = search_matches.get(panel.search_active_idx()).copied();
+
+                    for (row_i, (src_idx, lineno, text)) in visual_rows.iter().skip(start).take(max_visible).enumerate() {
                         let y = body_y + row_i * self.cell_h;
+
+                        // Diff row background tints (+ green, - red, @@ accent)
+                        match diff_line_kind(*lang, text) {
+                            DiffLineKind::Added => {
+                                fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, panel_w.saturating_sub(8), self.cell_h, palette.ansi[2], 26);
+                            }
+                            DiffLineKind::Removed => {
+                                fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, panel_w.saturating_sub(8), self.cell_h, palette.ansi[1], 28);
+                            }
+                            DiffLineKind::Hunk => {
+                                fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, panel_w.saturating_sub(8), self.cell_h, palette.accent, 34);
+                                fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, 3, self.cell_h, palette.accent, 210);
+                            }
+                            DiffLineKind::FileHeader | DiffLineKind::None => {}
+                        }
+
+                        // Highlight search match rows
+                        if active_match_line == Some(*src_idx) {
+                            fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, panel_w.saturating_sub(8), self.cell_h, palette.ansi[3], 64);
+                            fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, 3, self.cell_h, palette.ansi[3], 235);
+                        } else if !search_matches.is_empty() && search_matches.binary_search(src_idx).is_ok() {
+                            fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, panel_w.saturating_sub(8), self.cell_h, palette.ansi[3], 28);
+                        }
+
                         if highlight_line.is_some() && *lineno == *highlight_line {
                             fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, panel_w.saturating_sub(8), self.cell_h, palette.accent, 48);
                             fill_rect(&mut self.fb_pixels, w, h, panel_x + 4, y, 3, self.cell_h, palette.accent, 220);
@@ -1101,16 +1292,19 @@ impl Renderer {
                         };
                         let mut x = text_x;
                         let limit = text_x.saturating_add(text_max_w);
-                        for ch in text.chars() {
-                            if x + self.cell_w > limit {
-                                break;
+                        let hl_spans = crate::syntax::highlight_line(*lang, text, palette);
+                        'line_draw: for span in hl_spans {
+                            for ch in span.text.chars() {
+                                if x + self.cell_w > limit {
+                                    break 'line_draw;
+                                }
+                                if ch != ' ' {
+                                    self.draw_cell_char(w, h, x, y, ch, span.color, span.bold, false);
+                                }
+                                rendered.text.push(ch);
+                                rendered.char_bounds.push((x, x + self.cell_w));
+                                x += self.cell_w;
                             }
-                            if ch != ' ' {
-                                self.draw_char(w, h, x, y, ch, palette.fg);
-                            }
-                            rendered.text.push(ch);
-                            rendered.char_bounds.push((x, x + self.cell_w));
-                            x += self.cell_w;
                         }
                         self.sv_rendered_lines.push(rendered);
                     }
@@ -1120,22 +1314,109 @@ impl Renderer {
                 cache_id,
                 width,
                 height,
+                file_size,
+                format_label,
                 rgba,
                 ..
             } => {
-                self.blit_rgba_lanczos(
+                let (pan_x, pan_y) = panel.image_pan();
+                self.blit_rgba_viewport(
                     *cache_id,
                     w,
                     h,
                     rgba,
                     *width as usize,
                     *height as usize,
-                    body_x as isize,
-                    body_y as isize,
+                    body_x,
+                    body_y,
                     body_w,
                     body_h,
-                    false,
+                    panel.image_zoom(),
+                    pan_x,
+                    pan_y,
                 );
+                let footer_y = h.saturating_sub(footer_h);
+                fill_rect(&mut self.fb_pixels, w, h, panel_x, footer_y, panel_w, 1, palette.border, 255);
+                let info = format!(
+                    "{}×{} · {format_label} · {} · Zoom: {:.0}%  |  + / - / 0 · drag pan",
+                    width,
+                    height,
+                    format_size_human(*file_size),
+                    panel.image_zoom() * 100.0
+                );
+                self.draw_text_line(w, h, panel_x + 14, footer_y + 7, &info, palette.muted, panel_w.saturating_sub(28));
+            }
+            PreviewPayload::Pdf {
+                cache_id,
+                page_count,
+                current_page,
+                file_size,
+                page_raster,
+                markdown_lines,
+                ..
+            } => {
+                if panel.render_markdown() {
+                    if let Some((pw, ph, rgba)) = page_raster {
+                        let (pan_x, pan_y) = panel.image_pan();
+                        self.blit_rgba_viewport(
+                            *cache_id,
+                            w,
+                            h,
+                            rgba,
+                            *pw as usize,
+                            *ph as usize,
+                            body_x,
+                            body_y,
+                            body_w,
+                            body_h,
+                            panel.image_zoom(),
+                            pan_x,
+                            pan_y,
+                        );
+                        let footer_y = h.saturating_sub(footer_h);
+                        fill_rect(&mut self.fb_pixels, w, h, panel_x, footer_y, panel_w, 1, palette.border, 255);
+                        let info = format!(
+                            "Page {current_page}/{page_count} · {} · Zoom: {:.0}%  |  ←/→ page · Alt+M text · +/-/0",
+                            format_size_human(*file_size),
+                            panel.image_zoom() * 100.0
+                        );
+                        self.draw_text_line(w, h, panel_x + 14, footer_y + 7, &info, palette.muted, panel_w.saturating_sub(28));
+                    } else {
+                        let rect = PanelRect {
+                            fb_w: w,
+                            fb_h: h,
+                            x: body_x,
+                            y: body_y,
+                            w: body_w,
+                            h: body_h,
+                        };
+                        max_scroll_line = self.draw_markdown_body(
+                            rect,
+                            palette,
+                            markdown_lines,
+                            panel.content_version(),
+                            panel.scroll_line(),
+                            panel.word_wrap(),
+                        );
+                    }
+                } else {
+                    let rect = PanelRect {
+                        fb_w: w,
+                        fb_h: h,
+                        x: body_x,
+                        y: body_y,
+                        w: body_w,
+                        h: body_h,
+                    };
+                    max_scroll_line = self.draw_markdown_body(
+                        rect,
+                        palette,
+                        markdown_lines,
+                        panel.content_version(),
+                        panel.scroll_line(),
+                        panel.word_wrap(),
+                    );
+                }
             }
             PreviewPayload::Svg {
                 cache_id,
@@ -1145,19 +1426,29 @@ impl Renderer {
             } => {
                 if panel.render_markdown() {
                     if let Some((rw, rh, rgba)) = raster {
-                        self.blit_rgba_lanczos(
+                        let (pan_x, pan_y) = panel.image_pan();
+                        self.blit_rgba_viewport(
                             *cache_id,
                             w,
                             h,
                             rgba,
                             *rw as usize,
                             *rh as usize,
-                            body_x as isize,
-                            body_y as isize,
+                            body_x,
+                            body_y,
                             body_w,
                             body_h,
-                            false,
+                            panel.image_zoom(),
+                            pan_x,
+                            pan_y,
                         );
+                        let footer_y = h.saturating_sub(footer_h);
+                        fill_rect(&mut self.fb_pixels, w, h, panel_x, footer_y, panel_w, 1, palette.border, 255);
+                        let info = format!(
+                            "SVG ({rw}×{rh}) · Zoom: {:.0}%  |  + / - / 0 · drag pan · Alt+M XML",
+                            panel.image_zoom() * 100.0
+                        );
+                        self.draw_text_line(w, h, panel_x + 14, footer_y + 7, &info, palette.muted, panel_w.saturating_sub(28));
                     } else {
                         self.draw_text_line(
                             w,
@@ -1182,16 +1473,18 @@ impl Renderer {
                             };
                             let mut x = body_x;
                             let limit = body_x.saturating_add(body_w);
-                            for ch in line.chars() {
-                                if x + self.cell_w > limit {
-                                    break;
+                            for span in highlight_line(SyntaxLang::Html, line, palette) {
+                                for ch in span.text.chars() {
+                                    if x + self.cell_w > limit {
+                                        break;
+                                    }
+                                    if ch != ' ' {
+                                        self.draw_cell_char(w, h, x, y, ch, span.color, span.bold, false);
+                                    }
+                                    rendered.text.push(ch);
+                                    rendered.char_bounds.push((x, x + self.cell_w));
+                                    x += self.cell_w;
                                 }
-                                if ch != ' ' {
-                                    self.draw_char(w, h, x, y, ch, palette.fg);
-                                }
-                                rendered.text.push(ch);
-                                rendered.char_bounds.push((x, x + self.cell_w));
-                                x += self.cell_w;
                             }
                             self.sv_rendered_lines.push(rendered);
                         }
@@ -1215,16 +1508,18 @@ impl Renderer {
                         };
                         let mut x = text_x;
                         let limit = text_x.saturating_add(text_max_w);
-                        for ch in line.chars() {
-                            if x + self.cell_w > limit {
-                                break;
+                        for span in highlight_line(SyntaxLang::Html, line, palette) {
+                            for ch in span.text.chars() {
+                                if x + self.cell_w > limit {
+                                    break;
+                                }
+                                if ch != ' ' {
+                                    self.draw_cell_char(w, h, x, y, ch, span.color, span.bold, false);
+                                }
+                                rendered.text.push(ch);
+                                rendered.char_bounds.push((x, x + self.cell_w));
+                                x += self.cell_w;
                             }
-                            if ch != ' ' {
-                                self.draw_char(w, h, x, y, ch, palette.fg);
-                            }
-                            rendered.text.push(ch);
-                            rendered.char_bounds.push((x, x + self.cell_w));
-                            x += self.cell_w;
                         }
                         self.sv_rendered_lines.push(rendered);
                     }
@@ -1259,6 +1554,40 @@ impl Renderer {
                     );
                 }
             }
+        }
+
+        // Draw internal sv search bar (/) at the bottom of the panel
+        if has_search_bar {
+            let footer_y = h.saturating_sub(footer_h);
+            fill_rect(&mut self.fb_pixels, w, h, panel_x + 2, footer_y, panel_w.saturating_sub(2), footer_h, palette.bg, 235);
+            fill_rect(&mut self.fb_pixels, w, h, panel_x + 2, footer_y, panel_w.saturating_sub(2), 1, palette.accent, 220);
+            let matches = panel.search_matches();
+            let count_str = if matches.is_empty() {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", panel.search_active_idx() + 1, matches.len())
+            };
+            let cursor = if panel.is_search_open() { "_" } else { "" };
+            let prompt = format!("/{}{cursor}", panel.search_query());
+            let count_w = (count_str.len() + 2) * self.cell_w;
+            self.draw_text_line(
+                w,
+                h,
+                panel_x + 14,
+                footer_y + 7,
+                &prompt,
+                palette.fg,
+                panel_w.saturating_sub(count_w + 32),
+            );
+            self.draw_text_line(
+                w,
+                h,
+                panel_x + panel_w.saturating_sub(count_w + 10),
+                footer_y + 7,
+                &count_str,
+                palette.accent,
+                count_w,
+            );
         }
 
         // Draw selection highlight overlay over selected character bounds in sv panel
@@ -2005,6 +2334,56 @@ impl Renderer {
                     }
                     self.sv_rendered_lines.push(rendered);
                 }
+                MdVisualRow::TableRow {
+                    cells,
+                    col_widths,
+                    is_header,
+                    row_idx,
+                } => {
+                    let table_w: usize = col_widths.iter().sum::<usize>().min(rect.w);
+                    if *is_header {
+                        fill_rect(&mut self.fb_pixels, rect.fb_w, rect.fb_h, rect.x, y, table_w, row_h, palette.accent, 42);
+                        fill_rect(&mut self.fb_pixels, rect.fb_w, rect.fb_h, rect.x, y + row_h.saturating_sub(1), table_w, 1, palette.accent, 190);
+                    } else if row_idx % 2 == 1 {
+                        fill_rect(&mut self.fb_pixels, rect.fb_w, rect.fb_h, rect.x, y, table_w, row_h, palette.bg, 95);
+                    }
+                    fill_rect(&mut self.fb_pixels, rect.fb_w, rect.fb_h, rect.x, y + row_h.saturating_sub(1), table_w, 1, palette.border, 120);
+
+                    let mut rendered = SvRenderedLine {
+                        y_start: y,
+                        y_end: y + row_h,
+                        text: String::new(),
+                        char_bounds: Vec::new(),
+                    };
+                    let mut col_x = rect.x;
+                    let text_color = if *is_header { palette.accent } else { palette.fg };
+                    for (ci, col_w) in col_widths.iter().enumerate() {
+                        if col_x >= rect.x + rect.w {
+                            break;
+                        }
+                        if ci > 0 {
+                            fill_rect(&mut self.fb_pixels, rect.fb_w, rect.fb_h, col_x, y, 1, row_h, palette.border, 140);
+                            rendered.text.push('\t');
+                            rendered.char_bounds.push((col_x, col_x + 1));
+                        }
+                        let cell_text = cells.get(ci).map(String::as_str).unwrap_or("");
+                        let cell_limit = (col_x + col_w).saturating_sub(6).min(rect.x + rect.w);
+                        let mut cx = col_x + 6;
+                        for ch in cell_text.chars() {
+                            if cx + self.cell_w > cell_limit {
+                                break;
+                            }
+                            if ch != ' ' {
+                                self.draw_cell_char(rect.fb_w, rect.fb_h, cx, y + 3, ch, text_color, *is_header, false);
+                            }
+                            rendered.text.push(ch);
+                            rendered.char_bounds.push((cx, cx + self.cell_w));
+                            cx += self.cell_w;
+                        }
+                        col_x = col_x.saturating_add(*col_w);
+                    }
+                    self.sv_rendered_lines.push(rendered);
+                }
             }
             y += row_h;
         }
@@ -2101,6 +2480,10 @@ impl Renderer {
                     palette.accent,
                     190,
                 );
+                if let Some(url) = &span.url {
+                    self.sv_link_rects
+                        .push((span_start_x, y.saturating_sub(1), uw, line_h, url.clone()));
+                }
             }
             if span.strike && x > span_start_x {
                 let sw = x.min(limit).saturating_sub(span_start_x);
@@ -3155,6 +3538,7 @@ struct MdSpan {
     italic: bool,
     code: bool,
     link: bool,
+    url: Option<String>,
     strike: bool,
 }
 
@@ -3166,6 +3550,7 @@ impl MdSpan {
             italic: false,
             code: false,
             link: false,
+            url: None,
             strike: false,
         }
     }
@@ -3194,6 +3579,12 @@ enum MdVisualRow {
     },
     CodeLine {
         text: String,
+    },
+    TableRow {
+        cells: Vec<String>,
+        col_widths: Vec<usize>,
+        is_header: bool,
+        row_idx: usize,
     },
 }
 
@@ -3227,6 +3618,7 @@ fn md_row_height(row: &MdVisualRow, base_cell_h: usize) -> usize {
         | MdVisualRow::Quote { .. }
         | MdVisualRow::ListItem { .. } => base_cell_h + 5,
         MdVisualRow::CodeLine { .. } => base_cell_h + 2,
+        MdVisualRow::TableRow { .. } => base_cell_h + 6,
     }
 }
 
@@ -3323,11 +3715,14 @@ fn parse_md_inline(input: &str) -> Vec<MdSpan> {
                     if let Some(rel_close_p) = chars[close_b + 2..].iter().position(|&c| c == ')') {
                         let close_p = close_b + 2 + rel_close_p;
                         let label: String = chars[i + 1..close_b].iter().collect();
+                        let url_raw: String = chars[close_b + 2..close_p].iter().collect();
+                        let url_clean = url_raw.trim().to_string();
                         if !label.is_empty() {
                             flush_plain(&mut buf, &mut out);
                             out.push(MdSpan {
                                 text: label,
                                 link: true,
+                                url: (!url_clean.is_empty()).then_some(url_clean),
                                 ..MdSpan::plain(String::new())
                             });
                             i = close_p + 1;
@@ -3532,6 +3927,44 @@ fn parse_ordered_list_item(trimmed: &str) -> Option<(String, &str)> {
     Some((format!("{prefix_num}."), trimmed[dot_pos + 2..].trim()))
 }
 
+fn is_gfm_table_line(trimmed: &str) -> bool {
+    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 3
+}
+
+fn is_gfm_table_separator(trimmed: &str) -> bool {
+    is_gfm_table_line(trimmed)
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' '))
+        && trimmed.contains('-')
+}
+
+fn split_gfm_table_cells(trimmed: &str) -> Vec<String> {
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut esc = false;
+    for ch in inner.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_md_visual_rows<F>(
     lines: &[String],
@@ -3551,7 +3984,9 @@ where
     let code_max_chars = (body_w.saturating_sub(16) / base_cell_w.max(1)).max(8);
     let list_indent = (base_cell_w * 3).max(20);
 
-    for raw in lines {
+    let mut line_idx = 0usize;
+    while line_idx < lines.len() {
+        let raw = &lines[line_idx];
         let trimmed = raw.trim();
 
         if trimmed.starts_with("```") {
@@ -3559,6 +3994,7 @@ where
             rows.push(MdVisualRow::Blank {
                 height: (base_cell_h / 3).max(4),
             });
+            line_idx += 1;
             continue;
         }
 
@@ -3573,6 +4009,64 @@ where
             } else {
                 rows.push(MdVisualRow::CodeLine { text: raw.clone() });
             }
+            line_idx += 1;
+            continue;
+        }
+
+        // Contiguous GFM table block (`| ... |` rows)
+        if is_gfm_table_line(trimmed) {
+            let mut table_rows: Vec<(Vec<String>, bool)> = Vec::new();
+            let mut has_header_sep = false;
+            while line_idx < lines.len() {
+                let t = lines[line_idx].trim();
+                if !is_gfm_table_line(t) {
+                    break;
+                }
+                if is_gfm_table_separator(t) {
+                    if table_rows.len() == 1 {
+                        table_rows[0].1 = true;
+                        has_header_sep = true;
+                    }
+                    line_idx += 1;
+                    continue;
+                }
+                table_rows.push((split_gfm_table_cells(t), false));
+                line_idx += 1;
+            }
+            if !table_rows.is_empty() {
+                if !has_header_sep && table_rows.len() > 1 {
+                    table_rows[0].1 = true;
+                }
+                let col_count = table_rows.iter().map(|(c, _)| c.len()).max().unwrap_or(1).max(1);
+                let mut max_chars = vec![3usize; col_count];
+                for (cells, _) in &table_rows {
+                    for (ci, cell) in cells.iter().enumerate() {
+                        max_chars[ci] = max_chars[ci].max(cell.chars().count().min(36));
+                    }
+                }
+                let mut col_widths: Vec<usize> = max_chars
+                    .iter()
+                    .map(|&ch_n| (ch_n * base_cell_w.max(1) + 16).max(40))
+                    .collect();
+                let total_w: usize = col_widths.iter().sum();
+                if total_w > safe_w && total_w > 0 {
+                    let scale = safe_w as f32 / total_w as f32;
+                    for w in &mut col_widths {
+                        *w = ((*w as f32 * scale).floor() as usize).max(28);
+                    }
+                }
+                for (row_idx, (cells, is_header)) in table_rows.into_iter().enumerate() {
+                    rows.push(MdVisualRow::TableRow {
+                        cells,
+                        col_widths: col_widths.clone(),
+                        is_header,
+                        row_idx,
+                    });
+                }
+                rows.push(MdVisualRow::Blank {
+                    height: (base_cell_h / 2).max(6),
+                });
+            }
             continue;
         }
 
@@ -3582,11 +4076,13 @@ where
                     height: (base_cell_h / 2).max(6),
                 });
             }
+            line_idx += 1;
             continue;
         }
 
         if is_md_horizontal_rule(trimmed) {
             rows.push(MdVisualRow::Rule);
+            line_idx += 1;
             continue;
         }
 
@@ -3616,6 +4112,7 @@ where
                     is_last_line: idx + 1 == total,
                 });
             }
+            line_idx += 1;
             continue;
         }
 
@@ -3626,6 +4123,7 @@ where
             for line_spans in wrap_md_spans_px(&spans, max_px, base_font_px, word_wrap, &measure) {
                 rows.push(MdVisualRow::Quote { spans: line_spans });
             }
+            line_idx += 1;
             continue;
         }
 
@@ -3648,6 +4146,7 @@ where
                     is_first_line: idx == 0,
                 });
             }
+            line_idx += 1;
             continue;
         }
 
@@ -3666,17 +4165,7 @@ where
                     is_first_line: idx == 0,
                 });
             }
-            continue;
-        }
-
-        // GFM table separator row (|---|---|)
-        if trimmed.starts_with('|')
-            && trimmed.ends_with('|')
-            && trimmed
-                .chars()
-                .all(|c| matches!(c, '|' | '-' | ':' | ' '))
-        {
-            rows.push(MdVisualRow::Rule);
+            line_idx += 1;
             continue;
         }
 
@@ -3685,6 +4174,7 @@ where
         for line_spans in wrap_md_spans_px(&spans, safe_w, base_font_px, word_wrap, &measure) {
             rows.push(MdVisualRow::Paragraph { spans: line_spans });
         }
+        line_idx += 1;
     }
 
     rows
@@ -3703,7 +4193,31 @@ mod markdown_tests {
         let spans = parse_md_inline("Hello **Svela** with `sv README.md` and [docs](https://example.com)");
         assert!(spans.iter().any(|s| s.bold && s.text == "Svela"));
         assert!(spans.iter().any(|s| s.code && s.text == "sv README.md"));
-        assert!(spans.iter().any(|s| s.link && s.text == "docs"));
+        assert!(spans
+            .iter()
+            .any(|s| s.link && s.text == "docs" && s.url.as_deref() == Some("https://example.com")));
+    }
+
+    #[test]
+    fn builds_aligned_gfm_table_rows() {
+        let lines = vec![
+            "| Name | Role |".to_string(),
+            "| --- | --- |".to_string(),
+            "| Svela | Terminal |".to_string(),
+        ];
+        let rows = build_md_visual_rows(&lines, 400, 14.0, 9, 18, true, test_measure);
+        let table_rows: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match r {
+                MdVisualRow::TableRow {
+                    cells, is_header, ..
+                } => Some((cells.clone(), *is_header)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(table_rows.len(), 2);
+        assert_eq!(table_rows[0], (vec!["Name".to_string(), "Role".to_string()], true));
+        assert_eq!(table_rows[1], (vec!["Svela".to_string(), "Terminal".to_string()], false));
     }
 
     #[test]
