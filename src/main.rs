@@ -1,3 +1,4 @@
+mod cli;
 mod clipboard;
 mod config;
 mod dir_tree;
@@ -8,12 +9,13 @@ mod sv_panel;
 mod term;
 
 use anyhow::Result;
+use cli::{parse_cli_args, CliAction, CliLaunchOptions};
 use clipboard::{ClipboardManager, GridPoint, SelectionTarget, TextSelection};
-use config::SvelaConfig;
+use config::{CompiledKeybindings, SvelaConfig};
 use dir_tree::DirTreePanel;
 use kitty::KittyDirectStore;
 use pty::PtySession;
-use renderer::{DirTreeHit, Renderer, SearchOverlayState};
+use renderer::{DirTreeHit, HintsOverlayState, Renderer, SearchOverlayState};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use sv_panel::{error_payload, load_preview_payload, PreviewCommand, PreviewPayload, SidePreviewPanel};
-use term::{ClickedTarget, TerminalGrid};
+use term::{ClickedTarget, HintTarget, ScreenHint, TerminalGrid};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -34,6 +36,7 @@ pub enum AppEvent {
     PtyBytes(Vec<u8>),
     PtyExited,
     Tick,
+    SyncFlush,
     SvLoaded {
         request_id: u64,
         path: PathBuf,
@@ -45,11 +48,15 @@ pub enum AppEvent {
 
 struct SvelaApp {
     config: SvelaConfig,
+    keybindings: CompiledKeybindings,
+    launch: CliLaunchOptions,
     config_mtime: Option<SystemTime>,
     font_size_pt: f32,
     proxy: EventLoopProxy<AppEvent>,
     watching_flag: Arc<AtomicBool>,
     sv_load_seq: u64,
+    sync_dirty: bool,
+    sync_timer_armed: bool,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     pty: Option<PtySession>,
@@ -69,6 +76,10 @@ struct SvelaApp {
     search_query: String,
     search_matches: Vec<(usize, usize, usize)>,
     search_active_idx: usize,
+    hints_open: bool,
+    hints_items: Vec<ScreenHint>,
+    hints_input: String,
+    hints_copy_mode: bool,
     modifiers: ModifiersState,
     window_focused: bool,
     cursor_x: f64,
@@ -81,6 +92,7 @@ struct SvelaApp {
 impl SvelaApp {
     fn new(
         config: SvelaConfig,
+        launch: CliLaunchOptions,
         proxy: EventLoopProxy<AppEvent>,
         watching_flag: Arc<AtomicBool>,
     ) -> Self {
@@ -88,20 +100,29 @@ impl SvelaApp {
         let word_wrap = config.sv_panel.word_wrap;
         let palette = config.theme.preset.palette();
         let font_size_pt = config.font.size;
+        let keybindings = config.keybindings.compile();
         let config_mtime = SvelaConfig::config_path()
             .and_then(|p| fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
+        let mut term = TerminalGrid::new(96, 28, palette);
+        if let Some(dir) = &launch.working_dir {
+            term.cwd = Some(dir.clone());
+        }
         Self {
             config,
+            keybindings,
+            launch,
             config_mtime,
             font_size_pt,
             proxy,
             watching_flag,
             sv_load_seq: 0,
+            sync_dirty: false,
+            sync_timer_armed: false,
             window: None,
             renderer: None,
             pty: None,
-            term: TerminalGrid::new(96, 28, palette),
+            term,
             kitty: KittyDirectStore::default(),
             sv_panel: SidePreviewPanel::new(width_pct, word_wrap),
             dir_tree: DirTreePanel::new(),
@@ -117,6 +138,10 @@ impl SvelaApp {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_active_idx: 0,
+            hints_open: false,
+            hints_items: Vec::new(),
+            hints_input: String::new(),
+            hints_copy_mode: false,
             modifiers: ModifiersState::empty(),
             window_focused: true,
             cursor_x: 0.0,
@@ -204,6 +229,7 @@ impl SvelaApp {
             && !self.modifiers.shift_key()
             && !self.clipboard.is_open()
             && !self.search_open
+            && !self.hints_open
             && !self.is_cursor_over_sv()
             && !self.is_cursor_over_dir_tree()
     }
@@ -382,6 +408,7 @@ impl SvelaApp {
             (next_cfg.sv_panel.default_width_pct - self.config.sv_panel.default_width_pct).abs() > 0.1;
 
         self.config = next_cfg;
+        self.keybindings = self.config.keybindings.compile();
         self.term.set_palette(self.config.theme.preset.palette());
         self.sv_panel.set_word_wrap(self.config.sv_panel.word_wrap);
         if width_pct_changed {
@@ -505,10 +532,35 @@ impl SvelaApp {
         }
     }
 
+    fn activate_hint(&mut self, hint: ScreenHint, force_copy: bool) {
+        self.hints_open = false;
+        self.hints_items.clear();
+        self.hints_input.clear();
+        if force_copy || self.hints_copy_mode {
+            self.clipboard.copy(hint.target.copy_text());
+            return;
+        }
+        match hint.target {
+            HintTarget::Url(url) => open_external_url(&url),
+            HintTarget::FilePath { path, line } => self.spawn_sv_load(path, line, false),
+            HintTarget::GitHash(hash) => self.clipboard.copy(hash),
+        }
+    }
+
     fn encode_key_to_pty(&self, key_event: &KeyEvent) -> Option<Vec<u8>> {
         let shift = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
         let ctrl = self.modifiers.control_key();
+        let super_key = self.modifiers.super_key();
+
+        let kitty_flags = self.term.kitty_keyboard_flags();
+        if kitty_flags & 1 != 0 {
+            if let Some(seq) = encode_kitty_csi_u(key_event, shift, alt, ctrl, super_key, kitty_flags)
+            {
+                return Some(seq);
+            }
+        }
+
         let xterm_mod: u8 = 1
             + u8::from(shift)
             + (u8::from(alt) << 1)
@@ -645,8 +697,19 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
             return;
         }
 
+        let title = self
+            .launch
+            .title
+            .clone()
+            .unwrap_or_else(|| self.config.window.title.clone());
+        let app_id = self
+            .launch
+            .app_id
+            .clone()
+            .unwrap_or_else(|| "svela".to_string());
+
         let attrs = WindowAttributes::default()
-            .with_title(self.config.window.title.clone())
+            .with_title(title)
             .with_inner_size(LogicalSize::new(1080.0, 680.0))
             .with_decorations(self.config.window.show_titlebar)
             .with_transparent(
@@ -657,10 +720,10 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
         let attrs = {
             let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
                 attrs,
-                "svela",
-                "svela",
+                app_id.clone(),
+                app_id.clone(),
             );
-            winit::platform::x11::WindowAttributesExtX11::with_name(attrs, "svela", "svela")
+            winit::platform::x11::WindowAttributesExtX11::with_name(attrs, app_id.clone(), app_id)
         };
 
         let window = std::sync::Arc::new(
@@ -680,11 +743,13 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
         let grid_w = (cols * cell_w).min(u16::MAX as usize) as u16;
         let grid_h = (rows * cell_h).min(u16::MAX as usize) as u16;
 
-        let pty = PtySession::spawn_default_shell(
+        let pty = PtySession::spawn(
             cols as u16,
             rows as u16,
             grid_w,
             grid_h,
+            self.launch.working_dir.as_deref(),
+            self.launch.command.as_deref(),
             self.proxy.clone(),
         )
         .expect("failed to spawn PTY shell");
@@ -747,8 +812,30 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         self.search_active_idx = self.search_matches.len().saturating_sub(1);
                     }
                 }
-                if let Some(win) = &self.window {
-                    win.request_redraw();
+                if self.term.is_sync_output_active() {
+                    self.sync_dirty = true;
+                    if !self.sync_timer_armed {
+                        self.sync_timer_armed = true;
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(125));
+                            let _ = proxy.send_event(AppEvent::SyncFlush);
+                        });
+                    }
+                } else {
+                    self.sync_dirty = false;
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                }
+            }
+            AppEvent::SyncFlush => {
+                self.sync_timer_armed = false;
+                if self.sync_dirty && !self.term.is_sync_output_active() {
+                    self.sync_dirty = false;
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
                 }
             }
             AppEvent::SvLoaded {
@@ -1173,20 +1260,88 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 event: key_event,
                 ..
             } if key_event.state == ElementState::Pressed => {
-                let is_c = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("c"))
-                    || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyC);
-                let is_d = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("d"))
-                    || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyD);
-                let is_v = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
-                    || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyV);
-                let is_f = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("f"))
-                    || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyF);
-                let is_o = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("o"))
-                    || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyO);
+                let matches_kb = |kb: Option<config::ParsedKeyBinding>| {
+                    kb.is_some_and(|b| b.matches(self.modifiers, &key_event))
+                };
 
-                // Ctrl+Super(Win)+D toggles the left Folder Tree panel for quick directory switching
-                if self.modifiers.control_key() && self.modifiers.super_key() && is_d {
+                // Quick Hints keyboard picker (default Ctrl+Shift+H)
+                if matches_kb(self.keybindings.quick_hints) {
+                    if self.hints_open {
+                        self.hints_open = false;
+                        self.hints_items.clear();
+                        self.hints_input.clear();
+                    } else {
+                        self.search_open = false;
+                        self.dir_tree.close();
+                        self.clipboard.close_history();
+                        self.hints_items = self.term.collect_visible_hints();
+                        self.hints_input.clear();
+                        self.hints_copy_mode = false;
+                        self.hints_open = true;
+                    }
+                    self.update_cursor_icon();
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
+                // Keyboard navigation while Quick Hints overlay is open
+                if self.hints_open {
+                    match &key_event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.hints_open = false;
+                            self.hints_items.clear();
+                            self.hints_input.clear();
+                        }
+                        Key::Named(NamedKey::Tab) => {
+                            self.hints_copy_mode = !self.hints_copy_mode;
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            self.hints_input.pop();
+                        }
+                        _ => {
+                            if !self.modifiers.control_key()
+                                && !self.modifiers.alt_key()
+                                && !self.modifiers.super_key()
+                            {
+                                if let Key::Character(c) = &key_event.logical_key {
+                                    if let Some(ch) =
+                                        c.chars().next().filter(|ch| ch.is_ascii_alphabetic())
+                                    {
+                                        let lower = ch.to_ascii_lowercase();
+                                        self.hints_input.push(lower);
+                                        if let Some(found) = self
+                                            .hints_items
+                                            .iter()
+                                            .find(|h| h.label == self.hints_input)
+                                            .cloned()
+                                        {
+                                            let force_copy = self.modifiers.shift_key();
+                                            self.activate_hint(found, force_copy);
+                                        } else if !self
+                                            .hints_items
+                                            .iter()
+                                            .any(|h| h.label.starts_with(&self.hints_input))
+                                        {
+                                            self.hints_input.pop();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.update_cursor_icon();
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
+                // Toggle left Folder Tree drawer (default Ctrl+Super+D)
+                if matches_kb(self.keybindings.dir_tree) {
                     self.search_open = false;
+                    self.hints_open = false;
                     self.clipboard.close_history();
                     self.dir_tree.toggle(self.term.cwd.as_deref());
                     self.update_cursor_icon();
@@ -1196,9 +1351,10 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     return;
                 }
 
-                // Ctrl+Super(Win)+V toggles the searchable & pinnable Clipboard History overlay
-                if self.modifiers.control_key() && self.modifiers.super_key() && is_v {
+                // Toggle searchable & pinnable Clipboard History overlay (default Ctrl+Super+V)
+                if matches_kb(self.keybindings.clipboard_history) {
                     self.search_open = false;
+                    self.hints_open = false;
                     self.dir_tree.close();
                     self.clipboard.toggle_history();
                     self.update_cursor_icon();
@@ -1326,8 +1482,8 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     return;
                 }
 
-                // Ctrl+Shift+F toggles the scrollback search bar
-                if self.modifiers.control_key() && self.modifiers.shift_key() && is_f {
+                // Toggle scrollback search bar (default Ctrl+Shift+F)
+                if matches_kb(self.keybindings.search) {
                     self.search_open = !self.search_open;
                     if self.search_open {
                         self.refresh_search();
@@ -1377,35 +1533,22 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     return;
                 }
 
-                // Dynamic font zoom: Ctrl++ / Ctrl+=, Ctrl+- (leaves Ctrl+_ free for readline/nano undo), Ctrl+0
-                if self.modifiers.control_key() && !self.modifiers.alt_key() {
-                    let zoom_in = matches!(&key_event.logical_key, Key::Character(c) if c == "+" || c == "=")
-                        || key_event.physical_key == PhysicalKey::Code(KeyCode::Equal)
-                        || key_event.physical_key == PhysicalKey::Code(KeyCode::NumpadAdd);
-                    let zoom_out = (!self.modifiers.shift_key()
-                        && (matches!(&key_event.logical_key, Key::Character(c) if c == "-")
-                            || key_event.physical_key == PhysicalKey::Code(KeyCode::Minus)))
-                        || key_event.physical_key == PhysicalKey::Code(KeyCode::NumpadSubtract);
-                    let zoom_reset = !self.modifiers.shift_key()
-                        && (matches!(&key_event.logical_key, Key::Character(c) if c == "0")
-                            || key_event.physical_key == PhysicalKey::Code(KeyCode::Digit0)
-                            || key_event.physical_key == PhysicalKey::Code(KeyCode::Numpad0));
-                    if zoom_in {
-                        self.apply_font_zoom(self.font_size_pt + 1.0);
-                        return;
-                    }
-                    if zoom_out {
-                        self.apply_font_zoom(self.font_size_pt - 1.0);
-                        return;
-                    }
-                    if zoom_reset {
-                        self.apply_font_zoom(self.config.font.size);
-                        return;
-                    }
+                // Dynamic font zoom (defaults: Ctrl+= / Ctrl++ , Ctrl+- , Ctrl+0)
+                if matches_kb(self.keybindings.zoom_in) {
+                    self.apply_font_zoom(self.font_size_pt + 1.0);
+                    return;
+                }
+                if matches_kb(self.keybindings.zoom_out) {
+                    self.apply_font_zoom(self.font_size_pt - 1.0);
+                    return;
+                }
+                if matches_kb(self.keybindings.zoom_reset) {
+                    self.apply_font_zoom(self.config.font.size);
+                    return;
                 }
 
-                // Ctrl+Shift+C copies active text selection (Terminal or sv preview panel)
-                if self.modifiers.control_key() && self.modifiers.shift_key() && is_c {
+                // Copy active text selection (default Ctrl+Shift+C)
+                if matches_kb(self.keybindings.copy) {
                     self.copy_active_selection();
                     if let Some(win) = &self.window {
                         win.request_redraw();
@@ -1413,8 +1556,8 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     return;
                 }
 
-                // Ctrl+Shift+V pastes from system clipboard / history into the PTY
-                if self.modifiers.control_key() && self.modifiers.shift_key() && is_v {
+                // Paste from system clipboard / history (default Ctrl+Shift+V)
+                if matches_kb(self.keybindings.paste) {
                     if let Some(text) = self.clipboard.paste() {
                         self.paste_text_to_pty(&text);
                     }
@@ -1424,8 +1567,8 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     return;
                 }
 
-                // Ctrl+Shift+O opens the last command's output (OSC 133 or recent buffer) in sv
-                if self.modifiers.control_key() && self.modifiers.shift_key() && is_o {
+                // Open last command output in sv (default Ctrl+Shift+O)
+                if matches_kb(self.keybindings.command_output) {
                     if let Some(output) = self.term.last_command_output() {
                         self.sv_panel.open_inline_text("command-output.txt", &output);
                         self.update_cursor_icon();
@@ -1436,23 +1579,15 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     return;
                 }
 
-                // Ctrl+Shift+Up / Ctrl+Shift+Down jumps between OSC 133 shell prompts
-                if self.modifiers.control_key()
-                    && self.modifiers.shift_key()
-                    && !self.modifiers.alt_key()
-                    && !self.term.is_alt_screen()
-                {
-                    if key_event.logical_key == Key::Named(NamedKey::ArrowUp)
-                        && self.term.jump_prompt(-1)
-                    {
+                // Jump between OSC 133 shell prompts (defaults Ctrl+Shift+Up / Ctrl+Shift+Down)
+                if !self.term.is_alt_screen() {
+                    if matches_kb(self.keybindings.prompt_prev) && self.term.jump_prompt(-1) {
                         if let Some(win) = &self.window {
                             win.request_redraw();
                         }
                         return;
                     }
-                    if key_event.logical_key == Key::Named(NamedKey::ArrowDown)
-                        && self.term.jump_prompt(1)
-                    {
+                    if matches_kb(self.keybindings.prompt_next) && self.term.jump_prompt(1) {
                         if let Some(win) = &self.window {
                             win.request_redraw();
                         }
@@ -1627,17 +1762,13 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     }
                 }
 
-                // Alt+T toggles the window titlebar at runtime
-                if self.modifiers.alt_key() {
-                    let is_t = matches!(&key_event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("t"))
-                        || key_event.physical_key == PhysicalKey::Code(KeyCode::KeyT);
-                    if is_t {
-                        self.config.window.show_titlebar = !self.config.window.show_titlebar;
-                        if let Some(win) = &self.window {
-                            win.set_decorations(self.config.window.show_titlebar);
-                        }
-                        return;
+                // Toggle window titlebar at runtime (default Alt+T)
+                if matches_kb(self.keybindings.toggle_titlebar) {
+                    self.config.window.show_titlebar = !self.config.window.show_titlebar;
+                    if let Some(win) = &self.window {
+                        win.set_decorations(self.config.window.show_titlebar);
                     }
+                    return;
                 }
 
                 // Forward encoded input to the shell PTY (and snap back to the live prompt)
@@ -1688,6 +1819,15 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     } else {
                         None
                     };
+                    let hints_state = if self.hints_open {
+                        Some(HintsOverlayState {
+                            hints: &self.hints_items,
+                            input: &self.hints_input,
+                            copy_mode: self.hints_copy_mode,
+                        })
+                    } else {
+                        None
+                    };
                     renderer.render(
                         &self.config,
                         &self.term,
@@ -1697,11 +1837,55 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         self.selection,
                         &self.clipboard,
                         search_state,
+                        hints_state,
                     );
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Encodes disambiguated keys using Kitty Keyboard Protocol (`CSI codepoint ; mod u`).
+fn encode_kitty_csi_u(
+    key_event: &KeyEvent,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+    super_key: bool,
+    flags: u8,
+) -> Option<Vec<u8>> {
+    let mod_bits = u8::from(shift)
+        | (u8::from(alt) << 1)
+        | (u8::from(ctrl) << 2)
+        | (u8::from(super_key) << 3);
+    let mod_param = 1 + mod_bits;
+    let report_all = (flags & 8) != 0;
+
+    let fmt_csi_u = |cp: u32| -> Vec<u8> {
+        if mod_bits == 0 {
+            format!("\x1b[{cp}u").into_bytes()
+        } else {
+            format!("\x1b[{cp};{mod_param}u").into_bytes()
+        }
+    };
+
+    match &key_event.logical_key {
+        Key::Named(NamedKey::Escape) => Some(fmt_csi_u(27)),
+        Key::Named(NamedKey::Enter) if mod_bits != 0 || report_all => Some(fmt_csi_u(13)),
+        Key::Named(NamedKey::Tab) if mod_bits != 0 || report_all => Some(fmt_csi_u(9)),
+        Key::Named(NamedKey::Backspace) if mod_bits != 0 || report_all => Some(fmt_csi_u(127)),
+        Key::Named(NamedKey::Space) if ctrl || alt || super_key || report_all => Some(fmt_csi_u(32)),
+        Key::Character(c) if ctrl || alt || super_key || report_all => {
+            let ch = c.chars().next()?;
+            let base = if ch.is_ascii_alphabetic() {
+                ch.to_ascii_lowercase()
+            } else {
+                ch
+            };
+            Some(fmt_csi_u(base as u32))
+        }
+        _ => None,
     }
 }
 
@@ -1746,6 +1930,14 @@ fn shell_escape_path(path: &Path) -> String {
 }
 
 fn main() -> Result<()> {
+    let launch = match parse_cli_args(std::env::args())? {
+        CliAction::PrintAndExit(out) => {
+            print!("{out}");
+            return Ok(());
+        }
+        CliAction::Run(opts) => opts,
+    };
+
     let config = SvelaConfig::load_or_default()?;
     let event_loop: EventLoop<AppEvent> = EventLoop::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
@@ -1766,7 +1958,7 @@ fn main() -> Result<()> {
         }
     });
 
-    let mut app = SvelaApp::new(config, proxy, watching_flag);
+    let mut app = SvelaApp::new(config, launch, proxy, watching_flag);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
