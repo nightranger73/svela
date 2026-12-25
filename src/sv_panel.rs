@@ -123,6 +123,10 @@ impl SidePreviewPanel {
         self.watch_path.is_some()
     }
 
+    pub fn watch_path(&self) -> Option<&Path> {
+        self.watch_path.as_deref()
+    }
+
     pub fn is_tail_follow(&self) -> bool {
         self.tail_follow
     }
