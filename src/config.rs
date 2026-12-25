@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SvelaConfig {
     #[serde(default)]
     pub window: WindowConfig,
@@ -19,6 +19,7 @@ pub struct SvelaConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowConfig {
     pub show_titlebar: bool,
     pub title: String,
@@ -29,6 +30,7 @@ pub struct WindowConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeConfig {
     pub preset: ThemePreset,
 }
@@ -45,6 +47,7 @@ pub enum ThemePreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FontConfig {
     pub family: String,
     pub size: f32,
@@ -52,6 +55,7 @@ pub struct FontConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SvPanelConfig {
     pub default_width_pct: f32,
     pub dim_backdrop: bool,
@@ -60,6 +64,7 @@ pub struct SvPanelConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KittyConfig {
     pub direct_transmission: bool,
     pub max_inline_height_px: u32,
@@ -217,18 +222,6 @@ impl Default for KittyConfig {
     }
 }
 
-impl Default for SvelaConfig {
-    fn default() -> Self {
-        Self {
-            window: WindowConfig::default(),
-            theme: ThemeConfig::default(),
-            font: FontConfig::default(),
-            sv_panel: SvPanelConfig::default(),
-            kitty: KittyConfig::default(),
-        }
-    }
-}
-
 const DEFAULT_CONFIG_TOML: &str = include_str!("../config/svela.toml");
 
 impl SvelaConfig {
@@ -283,5 +276,25 @@ mod config_tests {
         let parsed: SvelaConfig =
             toml::from_str(DEFAULT_CONFIG_TOML).expect("embedded config/svela.toml must parse");
         assert!(parsed.font.size > 0.0);
+    }
+
+    #[test]
+    fn partial_config_uses_field_defaults() {
+        let partial = r#"
+[window]
+opacity = 0.92
+
+[font]
+size = 15.0
+"#;
+        let parsed: SvelaConfig = toml::from_str(partial).expect("partial config must parse");
+        assert!((parsed.window.opacity - 0.92).abs() < 1e-5);
+        assert!(parsed.window.show_titlebar);
+        assert_eq!(parsed.window.border_radius, 10);
+        assert_eq!(parsed.window.blur_radius, 16);
+        assert!((parsed.font.size - 15.0).abs() < 1e-5);
+        assert_eq!(parsed.font.family, "JetBrains Mono");
+        assert!(parsed.kitty.direct_transmission);
+        assert_eq!(parsed.kitty.chunk_size, 4096);
     }
 }
