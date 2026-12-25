@@ -2,6 +2,7 @@ use crate::AppEvent;
 use anyhow::Result;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
+use std::path::Path;
 use std::thread;
 use winit::event_loop::EventLoopProxy;
 
@@ -12,11 +13,14 @@ pub struct PtySession {
 }
 
 impl PtySession {
-    pub fn spawn_default_shell(
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
         cols: u16,
         rows: u16,
         pixel_width: u16,
         pixel_height: u16,
+        working_dir: Option<&Path>,
+        command: Option<&[String]>,
         proxy: EventLoopProxy<AppEvent>,
     ) -> Result<Self> {
         let pty_system = native_pty_system();
@@ -27,14 +31,25 @@ impl PtySession {
             pixel_height,
         })?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-        let mut cmd = CommandBuilder::new(shell);
-        if let Ok(cwd) = std::env::current_dir() {
+        let mut cmd = if let Some(argv) = command.filter(|a| !a.is_empty()) {
+            let mut c = CommandBuilder::new(&argv[0]);
+            for arg in &argv[1..] {
+                c.arg(arg);
+            }
+            c
+        } else {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+            CommandBuilder::new(shell)
+        };
+        if let Some(dir) = working_dir {
+            cmd.cwd(dir);
+        } else if let Ok(cwd) = std::env::current_dir() {
             cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "svela");
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         cmd.env("KITTY_WINDOW_ID", "1");
         cmd.env("SVELA_TERM", "1");
 
