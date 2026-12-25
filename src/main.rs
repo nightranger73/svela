@@ -15,10 +15,12 @@ use kitty::KittyDirectStore;
 use pty::PtySession;
 use renderer::{DirTreeHit, Renderer, SearchOverlayState};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use sv_panel::{PreviewCommand, SidePreviewPanel};
+use sv_panel::{load_preview_payload, PreviewCommand, PreviewPayload, SidePreviewPanel};
 use term::{ClickedTarget, TerminalGrid};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -32,6 +34,13 @@ pub enum AppEvent {
     PtyBytes(Vec<u8>),
     PtyExited,
     Tick,
+    SvLoaded {
+        request_id: u64,
+        path: PathBuf,
+        line: Option<usize>,
+        watch: bool,
+        payload: PreviewPayload,
+    },
 }
 
 struct SvelaApp {
@@ -39,7 +48,9 @@ struct SvelaApp {
     config_mtime: Option<SystemTime>,
     font_size_pt: f32,
     proxy: EventLoopProxy<AppEvent>,
-    window: Option<std::sync::Arc<Window>>,
+    watching_flag: Arc<AtomicBool>,
+    sv_load_seq: u64,
+    window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     pty: Option<PtySession>,
     term: TerminalGrid,
@@ -68,7 +79,11 @@ struct SvelaApp {
 }
 
 impl SvelaApp {
-    fn new(config: SvelaConfig, proxy: EventLoopProxy<AppEvent>) -> Self {
+    fn new(
+        config: SvelaConfig,
+        proxy: EventLoopProxy<AppEvent>,
+        watching_flag: Arc<AtomicBool>,
+    ) -> Self {
         let width_pct = config.sv_panel.default_width_pct;
         let word_wrap = config.sv_panel.word_wrap;
         let palette = config.theme.preset.palette();
@@ -81,6 +96,8 @@ impl SvelaApp {
             config_mtime,
             font_size_pt,
             proxy,
+            watching_flag,
+            sv_load_seq: 0,
             window: None,
             renderer: None,
             pty: None,
@@ -108,6 +125,50 @@ impl SvelaApp {
             cursor_icon: CursorIcon::Default,
             dragging_divider: false,
         }
+    }
+
+    fn mouse_cell_coords(&self, x: f64, y: f64) -> Option<(usize, usize)> {
+        let renderer = self.renderer.as_ref()?;
+        let pad = self.config.window.padding as f64;
+        let (cw, ch) = renderer.cell_size();
+        let col = (((x - pad).max(0.0)) / (cw.max(1) as f64))
+            .floor()
+            .min(self.term.cols.saturating_sub(1) as f64) as usize;
+        let row = (((y - pad).max(0.0)) / (ch.max(1) as f64))
+            .floor()
+            .min(self.term.rows.saturating_sub(1) as f64) as usize;
+        Some((col, row))
+    }
+
+    fn spawn_sv_load(&mut self, path: PathBuf, line: Option<usize>, watch: bool) {
+        self.sv_load_seq = self.sv_load_seq.wrapping_add(1);
+        let request_id = self.sv_load_seq;
+        let cache_id = self.sv_panel.alloc_cache_id();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || match load_preview_payload(&path, line, cache_id) {
+            Ok(payload) => {
+                let _ = proxy.send_event(AppEvent::SvLoaded {
+                    request_id,
+                    path,
+                    line,
+                    watch,
+                    payload,
+                });
+            }
+            Err(err) => {
+                eprintln!("sv preview error: {err}");
+            }
+        });
+    }
+
+    fn dismiss_sv_panel(&mut self) {
+        self.sv_load_seq = self.sv_load_seq.wrapping_add(1);
+        self.sv_panel.dismiss();
+        self.watching_flag.store(false, Ordering::Relaxed);
+        if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+            self.selection = None;
+        }
+        self.update_cursor_icon();
     }
 
     fn is_cursor_over_sv(&self) -> bool {
@@ -307,24 +368,58 @@ impl SvelaApp {
         };
         self.config_mtime = Some(mtime);
 
+        let font_family_changed = next_cfg.font.family != self.config.font.family;
         let font_changed = (next_cfg.font.size - self.config.font.size).abs() > 0.05
             || (next_cfg.font.line_height - self.config.font.line_height).abs() > 0.02;
         let titlebar_changed = next_cfg.window.show_titlebar != self.config.window.show_titlebar;
+        let title_changed = next_cfg.window.title != self.config.window.title;
+        let padding_changed = next_cfg.window.padding != self.config.window.padding;
+        let prev_alpha = self.config.window.opacity < 1.0 || self.config.window.border_radius > 0;
+        let next_alpha = next_cfg.window.opacity < 1.0 || next_cfg.window.border_radius > 0;
+        let width_pct_changed =
+            (next_cfg.sv_panel.default_width_pct - self.config.sv_panel.default_width_pct).abs() > 0.1;
 
         self.config = next_cfg;
         self.term.set_palette(self.config.theme.preset.palette());
         self.sv_panel.set_word_wrap(self.config.sv_panel.word_wrap);
+        if width_pct_changed {
+            self.sv_panel.set_width_pct(self.config.sv_panel.default_width_pct);
+        }
 
         if titlebar_changed {
             if let Some(win) = &self.window {
                 win.set_decorations(self.config.window.show_titlebar);
             }
         }
-        if font_changed {
+        if title_changed {
+            if let Some(win) = &self.window {
+                win.set_title(&self.config.window.title);
+            }
+        }
+        if prev_alpha != next_alpha {
+            if let Some(win) = &self.window {
+                win.set_transparent(next_alpha);
+            }
+            if let Some(renderer) = &mut self.renderer {
+                renderer.update_transparency(next_alpha);
+            }
+        }
+        if font_family_changed {
+            self.font_size_pt = self.config.font.size;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_font_family(
+                    &self.config.font.family,
+                    self.font_size_pt,
+                    self.config.font.line_height,
+                );
+            }
+        } else if font_changed {
             self.font_size_pt = self.config.font.size;
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_font_size(self.font_size_pt, self.config.font.line_height);
             }
+        }
+        if font_family_changed || font_changed || padding_changed {
             if let Some(size) = self.window.as_ref().map(|win| win.inner_size()) {
                 self.sync_grid_size(size.width, size.height);
             }
@@ -356,20 +451,12 @@ impl SvelaApp {
     fn apply_osc_sv(&mut self, command: PreviewCommand) {
         match command {
             PreviewCommand::Open { path, line, watch } => {
-                if let Err(err) = self.sv_panel.open_path_opts(&path, line, watch) {
-                    eprintln!("sv preview error: {err}");
-                } else if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
-                    self.selection = None;
-                }
+                self.spawn_sv_load(path, line, watch);
             }
             PreviewCommand::Close => {
-                self.sv_panel.dismiss();
-                if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
-                    self.selection = None;
-                }
+                self.dismiss_sv_panel();
             }
         }
-        self.update_cursor_icon();
     }
 
     fn paste_text_to_pty(&mut self, text: &str) {
@@ -560,7 +647,9 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
             .with_title(self.config.window.title.clone())
             .with_inner_size(LogicalSize::new(1080.0, 680.0))
             .with_decorations(self.config.window.show_titlebar)
-            .with_transparent(self.config.window.opacity < 1.0);
+            .with_transparent(
+                self.config.window.opacity < 1.0 || self.config.window.border_radius > 0,
+            );
 
         #[cfg(target_os = "linux")]
         let attrs = {
@@ -619,9 +708,16 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     &mut self.kitty,
                     cell_w,
                     cell_h,
-                    self.config.kitty.max_inline_height_px as usize,
+                    &self.config.kitty,
                 );
 
+                if outcome.evicted_scrollback_rows > 0 {
+                    if let Some(sel) = &mut self.selection {
+                        if !sel.shift_rows_up(outcome.evicted_scrollback_rows) {
+                            self.selection = None;
+                        }
+                    }
+                }
                 if let Some(pty) = &mut self.pty {
                     for reply in outcome.pty_replies {
                         let _ = pty.write_bytes(&reply);
@@ -649,6 +745,28 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         self.search_active_idx = self.search_matches.len().saturating_sub(1);
                     }
                 }
+                if let Some(win) = &self.window {
+                    win.request_redraw();
+                }
+            }
+            AppEvent::SvLoaded {
+                request_id,
+                path,
+                line,
+                watch,
+                payload,
+            } => {
+                if request_id != self.sv_load_seq {
+                    return;
+                }
+                self.sv_panel
+                    .apply_loaded_payload(&path, payload, line, watch, true);
+                self.watching_flag
+                    .store(self.sv_panel.is_watching(), Ordering::Relaxed);
+                if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+                    self.selection = None;
+                }
+                self.update_cursor_icon();
                 if let Some(win) = &self.window {
                     win.request_redraw();
                 }
@@ -694,16 +812,13 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
             }
             WindowEvent::DroppedFile(path) => {
                 if self.modifiers.alt_key() {
-                    if let Err(err) = self.sv_panel.open_path_opts(&path, None, false) {
-                        eprintln!("sv drop preview error: {err}");
-                    }
-                    self.update_cursor_icon();
+                    self.spawn_sv_load(path, None, false);
                 } else {
                     let escaped = format!("{} ", shell_escape_path(&path));
                     self.paste_text_to_pty(&escaped);
-                }
-                if let Some(win) = &self.window {
-                    win.request_redraw();
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
                 }
             }
             WindowEvent::CursorEntered { .. } => {
@@ -734,15 +849,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     && (self.term.mouse_mode == 1003
                         || (self.term.mouse_mode == 1002 && self.mouse_left_down))
                 {
-                    if let Some(renderer) = &self.renderer {
-                        let pad = self.config.window.padding as f64;
-                        let (cw, ch) = renderer.cell_size();
-                        let col = (((position.x - pad).max(0.0)) / (cw.max(1) as f64))
-                            .floor()
-                            .min(self.term.cols.saturating_sub(1) as f64) as usize;
-                        let row = (((position.y - pad).max(0.0)) / (ch.max(1) as f64))
-                            .floor()
-                            .min(self.term.rows.saturating_sub(1) as f64) as usize;
+                    if let Some((col, row)) = self.mouse_cell_coords(position.x, position.y) {
                         let code = if self.mouse_left_down { 32 } else { 35 };
                         self.send_mouse_report(code, true, col, row);
                     }
@@ -771,15 +878,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 // Middle-click paste (PRIMARY selection) or forward to TUI mouse app
                 if button == MouseButton::Middle {
                     if self.mouse_reporting_active() {
-                        if let Some(renderer) = &self.renderer {
-                            let pad = self.config.window.padding as f64;
-                            let (cw, ch) = renderer.cell_size();
-                            let col = (((self.cursor_x - pad).max(0.0)) / (cw.max(1) as f64))
-                                .floor()
-                                .min(self.term.cols.saturating_sub(1) as f64) as usize;
-                            let row = (((self.cursor_y - pad).max(0.0)) / (ch.max(1) as f64))
-                                .floor()
-                                .min(self.term.rows.saturating_sub(1) as f64) as usize;
+                        if let Some((col, row)) = self.mouse_cell_coords(self.cursor_x, self.cursor_y) {
                             self.send_mouse_report(1, state == ElementState::Pressed, col, row);
                         }
                         return;
@@ -798,15 +897,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 // Right-click forwarded to TUI apps when mouse reporting is enabled
                 if button == MouseButton::Right {
                     if self.mouse_reporting_active() {
-                        if let Some(renderer) = &self.renderer {
-                            let pad = self.config.window.padding as f64;
-                            let (cw, ch) = renderer.cell_size();
-                            let col = (((self.cursor_x - pad).max(0.0)) / (cw.max(1) as f64))
-                                .floor()
-                                .min(self.term.cols.saturating_sub(1) as f64) as usize;
-                            let row = (((self.cursor_y - pad).max(0.0)) / (ch.max(1) as f64))
-                                .floor()
-                                .min(self.term.rows.saturating_sub(1) as f64) as usize;
+                        if let Some((col, row)) = self.mouse_cell_coords(self.cursor_x, self.cursor_y) {
                             self.send_mouse_report(2, state == ElementState::Pressed, col, row);
                         }
                     }
@@ -850,11 +941,13 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                             }
                             DirTreeHit::RowActivate(idx) => {
                                 if let Some(path) = self.dir_tree.confirm_at(idx) {
-                                    let cmd = DirTreePanel::shell_cd_command(&path);
-                                    if let Some(pty) = &mut self.pty {
-                                        let _ = pty.write_bytes(cmd.as_bytes());
+                                    if !self.term.is_alt_screen() {
+                                        let cmd = DirTreePanel::shell_cd_command(&path);
+                                        if let Some(pty) = &mut self.pty {
+                                            let _ = pty.write_bytes(cmd.as_bytes());
+                                        }
+                                        self.term.cwd = Some(path);
                                     }
-                                    self.term.cwd = Some(path);
                                 }
                             }
                             DirTreeHit::Inside => {}
@@ -903,15 +996,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
 
                     // Forward left-click to TUI apps when mouse reporting is active (hold Shift to bypass & select)
                     if self.mouse_reporting_active() {
-                        if let Some(renderer) = &self.renderer {
-                            let pad = self.config.window.padding as f64;
-                            let (cw, ch) = renderer.cell_size();
-                            let col = (((self.cursor_x - pad).max(0.0)) / (cw.max(1) as f64))
-                                .floor()
-                                .min(self.term.cols.saturating_sub(1) as f64) as usize;
-                            let row = (((self.cursor_y - pad).max(0.0)) / (ch.max(1) as f64))
-                                .floor()
-                                .min(self.term.rows.saturating_sub(1) as f64) as usize;
+                        if let Some((col, row)) = self.mouse_cell_coords(self.cursor_x, self.cursor_y) {
                             self.send_mouse_report(0, true, col, row);
                         }
                         return;
@@ -929,13 +1014,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                         return;
                                     }
                                     ClickedTarget::FilePath { path, line } => {
-                                        if let Err(err) = self.sv_panel.open_path_opts(&path, line, false) {
-                                            eprintln!("sv click preview error: {err}");
-                                        }
-                                        self.update_cursor_icon();
-                                        if let Some(win) = &self.window {
-                                            win.request_redraw();
-                                        }
+                                        self.spawn_sv_load(path, line, false);
                                         return;
                                     }
                                     _ => {}
@@ -1000,15 +1079,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 } else {
                     self.mouse_left_down = false;
                     if self.mouse_reporting_active() && !self.selecting && !self.dragging_divider {
-                        if let Some(renderer) = &self.renderer {
-                            let pad = self.config.window.padding as f64;
-                            let (cw, ch) = renderer.cell_size();
-                            let col = (((self.cursor_x - pad).max(0.0)) / (cw.max(1) as f64))
-                                .floor()
-                                .min(self.term.cols.saturating_sub(1) as f64) as usize;
-                            let row = (((self.cursor_y - pad).max(0.0)) / (ch.max(1) as f64))
-                                .floor()
-                                .min(self.term.rows.saturating_sub(1) as f64) as usize;
+                        if let Some((col, row)) = self.mouse_cell_coords(self.cursor_x, self.cursor_y) {
                             self.send_mouse_report(0, false, col, row);
                         }
                     }
@@ -1073,15 +1144,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         MouseScrollDelta::LineDelta(_, y) => y > 0.0,
                         MouseScrollDelta::PixelDelta(pos) => pos.y > 0.0,
                     };
-                    if let Some(renderer) = &self.renderer {
-                        let pad = self.config.window.padding as f64;
-                        let (cw, ch) = renderer.cell_size();
-                        let col = (((self.cursor_x - pad).max(0.0)) / (cw.max(1) as f64))
-                            .floor()
-                            .min(self.term.cols.saturating_sub(1) as f64) as usize;
-                        let row = (((self.cursor_y - pad).max(0.0)) / (ch.max(1) as f64))
-                            .floor()
-                            .min(self.term.rows.saturating_sub(1) as f64) as usize;
+                    if let Some((col, row)) = self.mouse_cell_coords(self.cursor_x, self.cursor_y) {
                         self.send_mouse_report(if scroll_up { 64 } else { 65 }, true, col, row);
                     }
                     return;
@@ -1169,11 +1232,13 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                 self.dir_tree.confirm_selected()
                             };
                             if let Some(path) = target {
-                                let cmd = DirTreePanel::shell_cd_command(&path);
-                                if let Some(pty) = &mut self.pty {
-                                    let _ = pty.write_bytes(cmd.as_bytes());
+                                if !self.term.is_alt_screen() {
+                                    let cmd = DirTreePanel::shell_cd_command(&path);
+                                    if let Some(pty) = &mut self.pty {
+                                        let _ = pty.write_bytes(cmd.as_bytes());
+                                    }
+                                    self.term.cwd = Some(path);
                                 }
-                                self.term.cwd = Some(path);
                             }
                         }
                         Key::Character(ch)
@@ -1310,13 +1375,14 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     return;
                 }
 
-                // Dynamic font zoom: Ctrl++ / Ctrl+=, Ctrl+-, Ctrl+0
+                // Dynamic font zoom: Ctrl++ / Ctrl+=, Ctrl+- (leaves Ctrl+_ free for readline/nano undo), Ctrl+0
                 if self.modifiers.control_key() && !self.modifiers.alt_key() {
                     let zoom_in = matches!(&key_event.logical_key, Key::Character(c) if c == "+" || c == "=")
                         || key_event.physical_key == PhysicalKey::Code(KeyCode::Equal)
                         || key_event.physical_key == PhysicalKey::Code(KeyCode::NumpadAdd);
-                    let zoom_out = matches!(&key_event.logical_key, Key::Character(c) if c == "-" || c == "_")
-                        || key_event.physical_key == PhysicalKey::Code(KeyCode::Minus)
+                    let zoom_out = (!self.modifiers.shift_key()
+                        && (matches!(&key_event.logical_key, Key::Character(c) if c == "-")
+                            || key_event.physical_key == PhysicalKey::Code(KeyCode::Minus)))
                         || key_event.physical_key == PhysicalKey::Code(KeyCode::NumpadSubtract);
                     let zoom_reset = !self.modifiers.shift_key()
                         && (matches!(&key_event.logical_key, Key::Character(c) if c == "0")
@@ -1397,11 +1463,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     && self.config.sv_panel.dismiss_on_esc
                     && key_event.logical_key == Key::Named(NamedKey::Escape)
                 {
-                    self.sv_panel.dismiss();
-                    if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
-                        self.selection = None;
-                    }
-                    self.update_cursor_icon();
+                    self.dismiss_sv_panel();
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }
@@ -1589,6 +1651,21 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     }
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_scale_factor(
+                        scale_factor,
+                        self.font_size_pt,
+                        self.config.font.line_height,
+                    );
+                }
+                if let Some(size) = self.window.as_ref().map(|win| win.inner_size()) {
+                    self.sync_grid_size(size.width, size.height);
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                }
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(new_size);
@@ -1613,7 +1690,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         &self.config,
                         &self.term,
                         &self.kitty,
-                        &self.sv_panel,
+                        &mut self.sv_panel,
                         &self.dir_tree,
                         self.selection,
                         &self.clipboard,
@@ -1626,16 +1703,26 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
     }
 }
 
+fn spawn_and_reap(mut cmd: Command) {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 fn open_external_url(url: &str) {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return;
     }
-    let _ = Command::new("xdg-open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(url);
+    spawn_and_reap(cmd);
 }
 
 fn send_desktop_notification(exit_code: i32, secs: u64) {
@@ -1645,12 +1732,9 @@ fn send_desktop_notification(exit_code: i32, secs: u64) {
         "Svela — Command failed"
     };
     let body = format!("Exited with status {exit_code} after {secs}s");
-    let _ = Command::new("notify-send")
-        .args(["-a", "Svela", "-i", "svela", summary, &body])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut cmd = Command::new("notify-send");
+    cmd.args(["-a", "Svela", "-i", "svela", summary, &body]);
+    spawn_and_reap(cmd);
 }
 
 fn shell_escape_path(path: &Path) -> String {
@@ -1663,17 +1747,24 @@ fn main() -> Result<()> {
     let config = SvelaConfig::load_or_default()?;
     let event_loop: EventLoop<AppEvent> = EventLoop::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    let watching_flag = Arc::new(AtomicBool::new(false));
 
-    // Background 450ms ticker for config.toml hot-reload and sv --watch live refresh
+    // Adaptive background ticker: 450ms when sv --watch is active, 1500ms when idle for config reload
     let tick_proxy = proxy.clone();
+    let tick_watching = watching_flag.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(450));
+        let delay = if tick_watching.load(Ordering::Relaxed) {
+            Duration::from_millis(450)
+        } else {
+            Duration::from_millis(1500)
+        };
+        std::thread::sleep(delay);
         if tick_proxy.send_event(AppEvent::Tick).is_err() {
             break;
         }
     });
 
-    let mut app = SvelaApp::new(config, proxy);
+    let mut app = SvelaApp::new(config, proxy, watching_flag);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
