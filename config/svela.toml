@@ -32,3 +32,19 @@ word_wrap = false
 direct_transmission = true
 max_inline_height_px = 260
 chunk_size = 4096
+
+[keybindings]
+# Set any shortcut to "none" to disable it (useful to avoid Wayland compositor Super conflicts)
+copy = "Ctrl+Shift+C"
+paste = "Ctrl+Shift+V"
+search = "Ctrl+Shift+F"
+command_output = "Ctrl+Shift+O"
+quick_hints = "Ctrl+Shift+H"
+dir_tree = "Ctrl+Super+D"
+clipboard_history = "Ctrl+Super+V"
+toggle_titlebar = "Alt+T"
+prompt_prev = "Ctrl+Shift+Up"
+prompt_next = "Ctrl+Shift+Down"
+zoom_in = "Ctrl+="
+zoom_out = "Ctrl+-"
+zoom_reset = "Ctrl+0"
