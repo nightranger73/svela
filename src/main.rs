@@ -6,6 +6,7 @@ mod kitty;
 mod pty;
 mod renderer;
 mod sv_panel;
+mod syntax;
 mod term;
 
 use anyhow::Result;
@@ -87,6 +88,9 @@ struct SvelaApp {
     cursor_inside: bool,
     cursor_icon: CursorIcon,
     dragging_divider: bool,
+    panning_sv_image: bool,
+    pan_last_x: f64,
+    pan_last_y: f64,
 }
 
 impl SvelaApp {
@@ -149,6 +153,9 @@ impl SvelaApp {
             cursor_inside: false,
             cursor_icon: CursorIcon::Default,
             dragging_divider: false,
+            panning_sv_image: false,
+            pan_last_x: 0.0,
+            pan_last_y: 0.0,
         }
     }
 
@@ -281,6 +288,8 @@ impl SvelaApp {
 
         let desired = if self.dragging_divider {
             CursorIcon::ColResize
+        } else if self.panning_sv_image {
+            CursorIcon::Grabbing
         } else if !self.cursor_inside
             || self.cursor_x < margin
             || self.cursor_y < margin
@@ -314,15 +323,26 @@ impl SvelaApp {
             if (self.cursor_x as f32 - divider_x).abs() <= 10.0 {
                 CursorIcon::ColResize
             } else if (self.cursor_x as f32) > divider_x {
-                let over_sv_text = self
+                let over_sv_link = self
                     .renderer
                     .as_ref()
-                    .map(|r| r.is_over_sv_text(self.cursor_x, self.cursor_y))
-                    .unwrap_or(false);
-                if over_sv_text {
-                    CursorIcon::Text
+                    .and_then(|r| r.hit_test_sv_link(self.cursor_x, self.cursor_y))
+                    .is_some();
+                if over_sv_link {
+                    CursorIcon::Pointer
+                } else if self.sv_panel.is_visual_canvas() {
+                    CursorIcon::Grab
                 } else {
-                    CursorIcon::Default
+                    let over_sv_text = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| r.is_over_sv_text(self.cursor_x, self.cursor_y))
+                        .unwrap_or(false);
+                    if over_sv_text {
+                        CursorIcon::Text
+                    } else {
+                        CursorIcon::Default
+                    }
                 }
             } else {
                 self.terminal_cursor_icon()
@@ -934,6 +954,15 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         }
                         win.request_redraw();
                     }
+                } else if self.panning_sv_image {
+                    let dx = (position.x - self.pan_last_x) as f32;
+                    let dy = (position.y - self.pan_last_y) as f32;
+                    self.pan_last_x = position.x;
+                    self.pan_last_y = position.y;
+                    self.sv_panel.pan_image(dx, dy);
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
                 } else if self.mouse_reporting_active()
                     && (self.term.mouse_mode == 1003
                         || (self.term.mouse_mode == 1002 && self.mouse_left_down))
@@ -1060,6 +1089,33 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                 return;
                             }
                             if (self.cursor_x as f32) > divider_x {
+                                // Clickable Markdown links inside sv
+                                if let Some(url) = self
+                                    .renderer
+                                    .as_ref()
+                                    .and_then(|r| r.hit_test_sv_link(self.cursor_x, self.cursor_y))
+                                    .map(str::to_string)
+                                {
+                                    if url.starts_with("http://") || url.starts_with("https://") {
+                                        open_external_url(&url);
+                                    } else if let Some(base_dir) =
+                                        self.sv_panel.active_path().and_then(|p| p.parent())
+                                    {
+                                        let candidate = base_dir.join(&url);
+                                        if candidate.exists() {
+                                            self.spawn_sv_load(candidate, None, false);
+                                        }
+                                    }
+                                    return;
+                                }
+                                // Drag-to-pan on visual image / SVG / PDF canvas
+                                if self.sv_panel.is_visual_canvas() {
+                                    self.panning_sv_image = true;
+                                    self.pan_last_x = self.cursor_x;
+                                    self.pan_last_y = self.cursor_y;
+                                    self.update_cursor_icon();
+                                    return;
+                                }
                                 if let Some(pt) = self
                                     .renderer
                                     .as_ref()
@@ -1184,6 +1240,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     }
                     self.selecting = false;
                     self.dragging_divider = false;
+                    self.panning_sv_image = false;
                     self.update_cursor_icon();
                 }
             }
@@ -1213,20 +1270,32 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 }
 
                 if self.is_cursor_over_sv() {
-                    let lines = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => -(y * 3.0).round() as isize,
-                        MouseScrollDelta::PixelDelta(pos) => {
-                            let v = -(pos.y / 18.0).round() as isize;
-                            if v == 0 && pos.y != 0.0 {
-                                if pos.y > 0.0 { -1 } else { 1 }
-                            } else {
-                                v
-                            }
+                    if self.sv_panel.is_visual_canvas() {
+                        let up = match delta {
+                            MouseScrollDelta::LineDelta(_, y) => y > 0.0,
+                            MouseScrollDelta::PixelDelta(pos) => pos.y > 0.0,
+                        };
+                        if self.modifiers.control_key() || !self.sv_panel.is_pdf_visual() {
+                            self.sv_panel.zoom_image(if up { 1.12 } else { 1.0 / 1.12 });
+                        } else {
+                            self.sv_panel.step_pdf_page(if up { -1 } else { 1 });
                         }
-                    };
-                    self.sv_panel.scroll_by(lines);
-                    if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
-                        self.selection = None;
+                    } else {
+                        let lines = match delta {
+                            MouseScrollDelta::LineDelta(_, y) => -(y * 3.0).round() as isize,
+                            MouseScrollDelta::PixelDelta(pos) => {
+                                let v = -(pos.y / 18.0).round() as isize;
+                                if v == 0 && pos.y != 0.0 {
+                                    if pos.y > 0.0 { -1 } else { 1 }
+                                } else {
+                                    v
+                                }
+                            }
+                        };
+                        self.sv_panel.scroll_by(lines);
+                        if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
+                            self.selection = None;
+                        }
                     }
                 } else if self.mouse_reporting_active() {
                     let scroll_up = match delta {
@@ -1595,12 +1664,56 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     }
                 }
 
-                // ESC immediately dismisses the sv side preview panel
+                // Keyboard input while internal sv search bar (/) is active
+                if self.sv_panel.is_open() && self.sv_panel.is_search_open() {
+                    match &key_event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.sv_panel.close_search(true);
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            if self.modifiers.shift_key() {
+                                self.sv_panel.step_search(-1);
+                            } else {
+                                self.sv_panel.close_search(false);
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            self.sv_panel.step_search(-1);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            self.sv_panel.step_search(1);
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            self.sv_panel.pop_search_char();
+                        }
+                        _ => {
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() {
+                                if let Some(text) = key_event.text.as_deref() {
+                                    for ch in text.chars() {
+                                        if !ch.is_control() {
+                                            self.sv_panel.push_search_char(ch);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
+                // ESC clears active sv search query first, otherwise immediately dismisses the sv panel
                 if self.sv_panel.is_open()
                     && self.config.sv_panel.dismiss_on_esc
                     && key_event.logical_key == Key::Named(NamedKey::Escape)
                 {
-                    self.dismiss_sv_panel();
+                    if !self.sv_panel.search_query().is_empty() {
+                        self.sv_panel.close_search(true);
+                    } else {
+                        self.dismiss_sv_panel();
+                    }
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }
@@ -1691,38 +1804,59 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                             }
                             return;
                         }
-                    } else if !self.modifiers.control_key() {
+                    } else if !self.modifiers.control_key() && !self.modifiers.super_key() {
                         match &key_event.logical_key {
                             Key::Named(NamedKey::ArrowUp) => {
-                                self.sv_panel.scroll_by(-1);
+                                if self.sv_panel.is_visual_canvas() && self.sv_panel.image_zoom() > 1.0 {
+                                    self.sv_panel.pan_image(0.0, 40.0);
+                                } else {
+                                    self.sv_panel.scroll_by(-1);
+                                }
                                 if let Some(win) = &self.window {
                                     win.request_redraw();
                                 }
                                 return;
                             }
                             Key::Named(NamedKey::ArrowDown) => {
-                                self.sv_panel.scroll_by(1);
+                                if self.sv_panel.is_visual_canvas() && self.sv_panel.image_zoom() > 1.0 {
+                                    self.sv_panel.pan_image(0.0, -40.0);
+                                } else {
+                                    self.sv_panel.scroll_by(1);
+                                }
                                 if let Some(win) = &self.window {
                                     win.request_redraw();
                                 }
                                 return;
                             }
                             Key::Named(NamedKey::PageUp) => {
-                                self.sv_panel.scroll_by(-18);
+                                if self.sv_panel.is_pdf_visual() {
+                                    self.sv_panel.step_pdf_page(-1);
+                                } else {
+                                    self.sv_panel.scroll_by(-18);
+                                }
                                 if let Some(win) = &self.window {
                                     win.request_redraw();
                                 }
                                 return;
                             }
                             Key::Named(NamedKey::PageDown) => {
-                                self.sv_panel.scroll_by(18);
+                                if self.sv_panel.is_pdf_visual() {
+                                    self.sv_panel.step_pdf_page(1);
+                                } else {
+                                    self.sv_panel.scroll_by(18);
+                                }
                                 if let Some(win) = &self.window {
                                     win.request_redraw();
                                 }
                                 return;
                             }
                             Key::Named(NamedKey::ArrowLeft) => {
-                                if self.sv_panel.step_sibling(-1) {
+                                let changed = if self.sv_panel.is_pdf_visual() {
+                                    self.sv_panel.step_pdf_page(-1)
+                                } else {
+                                    self.sv_panel.step_sibling(-1)
+                                };
+                                if changed {
                                     self.selection = None;
                                     if let Some(win) = &self.window {
                                         win.request_redraw();
@@ -1731,7 +1865,12 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                 return;
                             }
                             Key::Named(NamedKey::ArrowRight) => {
-                                if self.sv_panel.step_sibling(1) {
+                                let changed = if self.sv_panel.is_pdf_visual() {
+                                    self.sv_panel.step_pdf_page(1)
+                                } else {
+                                    self.sv_panel.step_sibling(1)
+                                };
+                                if changed {
                                     self.selection = None;
                                     if let Some(win) = &self.window {
                                         win.request_redraw();
@@ -1740,7 +1879,12 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                 return;
                             }
                             Key::Character(c) if c == "[" => {
-                                if self.sv_panel.step_sibling(-1) {
+                                let changed = if self.sv_panel.is_pdf_visual() {
+                                    self.sv_panel.step_pdf_page(-1)
+                                } else {
+                                    self.sv_panel.step_sibling(-1)
+                                };
+                                if changed {
                                     self.selection = None;
                                     if let Some(win) = &self.window {
                                         win.request_redraw();
@@ -1749,13 +1893,126 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                 return;
                             }
                             Key::Character(c) if c == "]" => {
-                                if self.sv_panel.step_sibling(1) {
+                                let changed = if self.sv_panel.is_pdf_visual() {
+                                    self.sv_panel.step_pdf_page(1)
+                                } else {
+                                    self.sv_panel.step_sibling(1)
+                                };
+                                if changed {
                                     self.selection = None;
                                     if let Some(win) = &self.window {
                                         win.request_redraw();
                                     }
                                 }
                                 return;
+                            }
+                            Key::Character(c) if c == "/" && !self.sv_panel.is_visual_canvas() => {
+                                self.sv_panel.open_search();
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c) if c == "g" && !self.sv_panel.is_visual_canvas() => {
+                                self.sv_panel.scroll_to_top();
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c) if c == "G" && !self.sv_panel.is_visual_canvas() => {
+                                self.sv_panel.scroll_to_bottom();
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c) if c == "F" && !self.sv_panel.is_visual_canvas() => {
+                                self.sv_panel.toggle_tail_follow();
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c)
+                                if c == "n"
+                                    && (self.sv_panel.has_search_matches()
+                                        || self.sv_panel.is_diff()) =>
+                            {
+                                if self.sv_panel.has_search_matches() {
+                                    self.sv_panel.step_search(1);
+                                } else {
+                                    self.sv_panel.jump_diff_hunk(1);
+                                }
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c)
+                                if c == "N" && self.sv_panel.has_search_matches() =>
+                            {
+                                self.sv_panel.step_search(-1);
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c)
+                                if c == "p"
+                                    && (self.sv_panel.is_diff()
+                                        || self.sv_panel.has_search_matches()) =>
+                            {
+                                if self.sv_panel.is_diff() {
+                                    self.sv_panel.jump_diff_hunk(-1);
+                                } else {
+                                    self.sv_panel.step_search(-1);
+                                }
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c)
+                                if (c == "+" || c == "=") && self.sv_panel.is_visual_canvas() =>
+                            {
+                                self.sv_panel.zoom_image(1.25);
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c)
+                                if c == "-" && self.sv_panel.is_visual_canvas() =>
+                            {
+                                self.sv_panel.zoom_image(1.0 / 1.25);
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c)
+                                if c == "0" && self.sv_panel.is_visual_canvas() =>
+                            {
+                                self.sv_panel.reset_image_view();
+                                if let Some(win) = &self.window {
+                                    win.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Character(c)
+                                if c == "e" && !self.term.is_alt_screen() =>
+                            {
+                                if let Some(cmd) = self.sv_panel.editor_open_command() {
+                                    self.dismiss_sv_panel();
+                                    if let Some(pty) = &mut self.pty {
+                                        let _ = pty.write_bytes(cmd.as_bytes());
+                                    }
+                                    if let Some(win) = &self.window {
+                                        win.request_redraw();
+                                    }
+                                    return;
+                                }
                             }
                             _ => {}
                         }
