@@ -6,7 +6,7 @@ set -eu
 
 # Piped stdin mode: cmd | sv
 if [ "$#" -eq 0 ] && [ ! -t 0 ]; then
-  TMP_FILE="${TMPDIR:-/tmp}/svela-pipe-$$.txt"
+  TMP_FILE="$(mktemp "${TMPDIR:-/tmp}/svela-pipe-XXXXXX.txt")"
   cat > "$TMP_FILE"
   printf '\033]777;sv;open;%s\007' "$TMP_FILE"
   exit 0
@@ -78,8 +78,19 @@ if [ ! -e "$TARGET" ]; then
   exit 1
 fi
 
-ABS_PATH="$(realpath "$TARGET" 2>/dev/null || readlink -f "$TARGET")"
-if [ "$WATCH" -eq 1 ]; then
+ABS_PATH="$(realpath -- "$TARGET" 2>/dev/null || readlink -f -- "$TARGET")"
+NL='
+'
+case "$ABS_PATH" in
+  *$(printf '\007')*|*$(printf '\033')*|*"$NL"*)
+    printf "sv: path contains unsupported control characters\n" >&2
+    exit 1
+    ;;
+esac
+
+if [ "$WATCH" -eq 1 ] && [ -n "$LINE" ]; then
+  printf '\033]777;sv;open-watch-line;%s;%s\007' "$LINE" "$ABS_PATH"
+elif [ "$WATCH" -eq 1 ]; then
   printf '\033]777;sv;watch;%s\007' "$ABS_PATH"
 elif [ -n "$LINE" ]; then
   printf '\033]777;sv;open-line;%s;%s\007' "$LINE" "$ABS_PATH"
