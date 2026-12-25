@@ -1,6 +1,6 @@
 [package]
 name = "svela"
-version = "0.2.5+1"
+version = "0.3.0"
 edition = "2021"
 description = "Minimal Linux terminal in Rust with kitty-direct graphics support and sv side preview panel"
 license = "GPL-2.0-only"
