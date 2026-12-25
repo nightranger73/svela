@@ -5,8 +5,10 @@
 show_titlebar = true
 title = "svela — zsh"
 opacity = 0.84
+# Frosted-glass backdrop blur radius (px) applied behind overlays (sv, folder tree, clipboard, search)
 blur_radius = 16
 padding = 16
+# Anti-aliased window corner radius in logical px (0 to disable)
 border_radius = 10
 
 [theme]
