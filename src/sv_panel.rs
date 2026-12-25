@@ -1,6 +1,7 @@
+use crate::syntax::SyntaxLang;
 use anyhow::{bail, Result};
 use flate2::read::{DeflateDecoder, GzDecoder};
-use image::{DynamicImage, ImageDecoder, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,9 @@ pub enum PreviewPayload {
     Text {
         path: PathBuf,
         lines: Vec<String>,
+        raw_lines: Option<Vec<String>>,
         is_markdown: bool,
+        lang: SyntaxLang,
         highlight_line: Option<usize>,
     },
     Image {
@@ -30,7 +33,18 @@ pub enum PreviewPayload {
         path: PathBuf,
         width: u32,
         height: u32,
+        file_size: u64,
+        format_label: String,
         rgba: Vec<u8>,
+    },
+    Pdf {
+        cache_id: u64,
+        path: PathBuf,
+        page_count: usize,
+        current_page: usize,
+        file_size: u64,
+        page_raster: Option<(u32, u32, Vec<u8>)>,
+        markdown_lines: Vec<String>,
     },
     Svg {
         cache_id: u64,
@@ -56,6 +70,14 @@ pub struct SidePreviewPanel {
     render_markdown: bool,
     scroll_line: usize,
     max_scroll_line: usize,
+    tail_follow: bool,
+    search_open: bool,
+    search_query: String,
+    search_matches: Vec<usize>,
+    search_active_idx: usize,
+    image_zoom: f32,
+    image_pan_x: f32,
+    image_pan_y: f32,
     content_version: u64,
     next_cache_id: u64,
     active: Option<PreviewPayload>,
@@ -74,6 +96,14 @@ impl SidePreviewPanel {
             render_markdown: true,
             scroll_line: 0,
             max_scroll_line: usize::MAX,
+            tail_follow: false,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_active_idx: 0,
+            image_zoom: 1.0,
+            image_pan_x: 0.0,
+            image_pan_y: 0.0,
             content_version: 1,
             next_cache_id: SV_CACHE_ID_BASE,
             active: None,
@@ -93,13 +123,314 @@ impl SidePreviewPanel {
         self.watch_path.is_some()
     }
 
+    pub fn is_tail_follow(&self) -> bool {
+        self.tail_follow
+    }
+
+    pub fn toggle_tail_follow(&mut self) {
+        self.tail_follow = !self.tail_follow;
+        if self.tail_follow && self.max_scroll_line < usize::MAX {
+            self.scroll_line = self.max_scroll_line;
+        }
+    }
+
+    pub fn is_diff(&self) -> bool {
+        matches!(
+            &self.active,
+            Some(PreviewPayload::Text {
+                lang: SyntaxLang::Diff,
+                ..
+            })
+        )
+    }
+
+    pub fn is_pdf_visual(&self) -> bool {
+        matches!(
+            &self.active,
+            Some(PreviewPayload::Pdf {
+                page_raster: Some(_),
+                ..
+            }) if self.render_markdown
+        )
+    }
+
+    pub fn is_visual_canvas(&self) -> bool {
+        match &self.active {
+            Some(PreviewPayload::Image { .. }) => true,
+            Some(PreviewPayload::Svg { raster: Some(_), .. }) => self.render_markdown,
+            Some(PreviewPayload::Pdf { page_raster: Some(_), .. }) => self.render_markdown,
+            _ => false,
+        }
+    }
+
+    pub fn image_zoom(&self) -> f32 {
+        self.image_zoom
+    }
+
+    pub fn image_pan(&self) -> (f32, f32) {
+        (self.image_pan_x, self.image_pan_y)
+    }
+
+    pub fn zoom_image(&mut self, factor: f32) {
+        self.image_zoom = (self.image_zoom * factor).clamp(0.25, 8.0);
+        if (self.image_zoom - 1.0).abs() < 0.04 {
+            self.image_zoom = 1.0;
+            self.image_pan_x = 0.0;
+            self.image_pan_y = 0.0;
+        }
+    }
+
+    pub fn reset_image_view(&mut self) {
+        self.image_zoom = 1.0;
+        self.image_pan_x = 0.0;
+        self.image_pan_y = 0.0;
+    }
+
+    pub fn pan_image(&mut self, dx: f32, dy: f32) {
+        self.image_pan_x = (self.image_pan_x + dx).clamp(-4000.0, 4000.0);
+        self.image_pan_y = (self.image_pan_y + dy).clamp(-4000.0, 4000.0);
+    }
+
+    pub fn is_search_open(&self) -> bool {
+        self.search_open
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    pub fn search_matches(&self) -> &[usize] {
+        &self.search_matches
+    }
+
+    pub fn search_active_idx(&self) -> usize {
+        self.search_active_idx
+    }
+
+    pub fn has_search_matches(&self) -> bool {
+        !self.search_matches.is_empty()
+    }
+
+    pub fn open_search(&mut self) {
+        self.search_open = true;
+        self.refresh_search();
+    }
+
+    pub fn close_search(&mut self, clear_query: bool) {
+        self.search_open = false;
+        if clear_query {
+            self.search_query.clear();
+            self.search_matches.clear();
+            self.search_active_idx = 0;
+        }
+    }
+
+    pub fn push_search_char(&mut self, ch: char) {
+        if self.search_query.len() < 96 {
+            self.search_query.push(ch);
+            self.refresh_search();
+        }
+    }
+
+    pub fn pop_search_char(&mut self) {
+        self.search_query.pop();
+        self.refresh_search();
+    }
+
+    fn searchable_lines(&self) -> Option<&[String]> {
+        match &self.active {
+            Some(PreviewPayload::Text {
+                lines,
+                raw_lines,
+                is_markdown,
+                ..
+            }) => {
+                if *is_markdown && !self.render_markdown {
+                    if let Some(raw) = raw_lines {
+                        return Some(raw.as_slice());
+                    }
+                }
+                Some(lines.as_slice())
+            }
+            Some(PreviewPayload::Pdf { markdown_lines, .. }) => Some(markdown_lines.as_slice()),
+            Some(PreviewPayload::Svg { source_lines, .. }) => Some(source_lines.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn refresh_search(&mut self) {
+        self.search_matches.clear();
+        self.search_active_idx = 0;
+        let q = self.search_query.trim().to_lowercase();
+        if q.is_empty() {
+            return;
+        }
+        let Some(lines) = self.searchable_lines() else {
+            return;
+        };
+        let mut found = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if line.to_lowercase().contains(&q) {
+                found.push(idx);
+                if found.len() >= 1000 {
+                    break;
+                }
+            }
+        }
+        self.search_matches = found;
+        if !self.search_matches.is_empty() {
+            let pos = self
+                .search_matches
+                .iter()
+                .position(|&ln| ln >= self.scroll_line)
+                .unwrap_or(0);
+            self.search_active_idx = pos;
+            self.tail_follow = false;
+            self.scroll_line = self.search_matches[pos].saturating_sub(2);
+        }
+    }
+
+    pub fn step_search(&mut self, delta: isize) -> bool {
+        if self.search_matches.is_empty() {
+            return false;
+        }
+        let len = self.search_matches.len() as isize;
+        self.search_active_idx =
+            ((self.search_active_idx as isize + delta).rem_euclid(len)) as usize;
+        self.tail_follow = false;
+        self.scroll_line = self.search_matches[self.search_active_idx].saturating_sub(2);
+        true
+    }
+
+    pub fn jump_diff_hunk(&mut self, dir: isize) -> bool {
+        let Some(PreviewPayload::Text {
+            lines,
+            lang: SyntaxLang::Diff,
+            ..
+        }) = &self.active
+        else {
+            return false;
+        };
+        let hunks: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.starts_with("@@ ").then_some(i))
+            .collect();
+        if hunks.is_empty() {
+            return false;
+        }
+        let target = if dir >= 0 {
+            hunks
+                .iter()
+                .copied()
+                .find(|&h| h > self.scroll_line)
+                .unwrap_or(hunks[0])
+        } else {
+            hunks
+                .iter()
+                .rev()
+                .copied()
+                .find(|&h| h < self.scroll_line)
+                .unwrap_or(*hunks.last().unwrap_or(&0))
+        };
+        self.tail_follow = false;
+        self.scroll_line = target;
+        true
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.tail_follow = false;
+        self.scroll_line = 0;
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        if self.max_scroll_line < usize::MAX {
+            self.scroll_line = self.max_scroll_line;
+        } else if let Some(lines) = self.searchable_lines() {
+            self.scroll_line = lines.len().saturating_sub(1);
+        }
+    }
+
+    pub fn step_pdf_page(&mut self, delta: isize) -> bool {
+        let Some(PreviewPayload::Pdf {
+            path,
+            page_count,
+            current_page,
+            ..
+        }) = &self.active
+        else {
+            return false;
+        };
+        if *page_count <= 1 {
+            return false;
+        }
+        let next = (*current_page as isize + delta).clamp(1, *page_count as isize) as usize;
+        if next == *current_page {
+            return false;
+        }
+        let pdf_path = path.clone();
+        let raster = render_pdf_page(&pdf_path, next);
+        let new_cache_id = self.alloc_cache_id();
+        if let Some(PreviewPayload::Pdf {
+            cache_id,
+            current_page,
+            page_raster,
+            ..
+        }) = &mut self.active
+        {
+            *cache_id = new_cache_id;
+            *current_page = next;
+            *page_raster = raster;
+            self.reset_image_view();
+            self.bump_version();
+            return true;
+        }
+        false
+    }
+
+    pub fn active_path(&self) -> Option<&Path> {
+        match &self.active {
+            Some(PreviewPayload::Text { path, .. })
+            | Some(PreviewPayload::Image { path, .. })
+            | Some(PreviewPayload::Pdf { path, .. })
+            | Some(PreviewPayload::Svg { path, .. })
+            | Some(PreviewPayload::Video { path, .. }) => Some(path.as_path()),
+            None => None,
+        }
+    }
+
+    /// Formats a POSIX shell command to open the currently previewed file in `$VISUAL`/`$EDITOR`
+    /// at the currently viewed line number.
+    pub fn editor_open_command(&self) -> Option<String> {
+        let path = self.active_path()?;
+        if !path.is_file() {
+            return None;
+        }
+        let editor = std::env::var("VISUAL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "vi".to_string());
+        let line = match &self.active {
+            Some(PreviewPayload::Text { highlight_line, .. }) => {
+                if self.scroll_line > 0 {
+                    Some(self.scroll_line + 1)
+                } else {
+                    *highlight_line
+                }
+            }
+            _ => None,
+        };
+        Some(format_editor_command(&editor, path, line))
+    }
+
     pub fn content_version(&self) -> u64 {
         self.content_version
     }
 
     pub fn set_max_scroll_line(&mut self, max_line: usize) {
         self.max_scroll_line = max_line;
-        if self.scroll_line > max_line {
+        if self.tail_follow || self.scroll_line > max_line {
             self.scroll_line = max_line;
         }
     }
@@ -140,10 +471,13 @@ impl SidePreviewPanel {
         self.render_markdown = !self.render_markdown;
         self.scroll_line = 0;
         self.max_scroll_line = usize::MAX;
+        self.tail_follow = false;
+        self.reset_image_view();
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
         if delta < 0 {
+            self.tail_follow = false;
             self.scroll_line = self.scroll_line.saturating_sub(delta.unsigned_abs());
         } else {
             self.scroll_line = self
@@ -162,6 +496,9 @@ impl SidePreviewPanel {
         self.active = None;
         self.scroll_line = 0;
         self.max_scroll_line = usize::MAX;
+        self.tail_follow = false;
+        self.close_search(true);
+        self.reset_image_view();
         self.watch_path = None;
         self.watch_mtime = None;
         self.watch_len = None;
@@ -186,21 +523,28 @@ impl SidePreviewPanel {
         self.cleanup_pipe_temp_if_any();
         self.scroll_line = 0;
         self.max_scroll_line = usize::MAX;
+        self.tail_follow = false;
+        self.close_search(true);
+        self.reset_image_view();
         self.render_markdown = false;
         self.watch_path = None;
         self.watch_mtime = None;
         self.watch_len = None;
         self.siblings.clear();
         self.sibling_idx = 0;
-        let lines = content
+        let path = PathBuf::from(title);
+        let lines: Vec<String> = content
             .lines()
             .take(MAX_PREVIEW_LINES)
             .map(str::to_string)
             .collect();
+        let lang = SyntaxLang::from_path_and_lines(&path, &lines);
         self.active = Some(PreviewPayload::Text {
-            path: PathBuf::from(title),
+            path,
             lines,
+            raw_lines: None,
             is_markdown: false,
+            lang,
             highlight_line: None,
         });
         self.bump_version();
@@ -217,6 +561,9 @@ impl SidePreviewPanel {
         self.cleanup_pipe_temp_if_any();
         self.scroll_line = line.map(|n| n.saturating_sub(4)).unwrap_or(0);
         self.max_scroll_line = usize::MAX;
+        self.tail_follow = false;
+        self.close_search(true);
+        self.reset_image_view();
         self.render_markdown = line.is_none();
         self.active = Some(payload);
         self.bump_version();
@@ -270,6 +617,7 @@ impl SidePreviewPanel {
         }
         let preserved_scroll = self.scroll_line;
         let preserved_md = self.render_markdown;
+        let preserved_follow = self.tail_follow;
         let preserved_hl = match &self.active {
             Some(PreviewPayload::Text { highlight_line, .. }) => *highlight_line,
             _ => None,
@@ -282,6 +630,13 @@ impl SidePreviewPanel {
             self.scroll_line = preserved_scroll;
             self.max_scroll_line = usize::MAX;
             self.render_markdown = preserved_md;
+            self.tail_follow = preserved_follow;
+            if !self.search_query.is_empty() {
+                self.refresh_search();
+                if self.tail_follow {
+                    self.scroll_to_bottom();
+                }
+            }
             self.bump_version();
             true
         } else {
@@ -358,6 +713,24 @@ pub fn load_preview_payload(
         bail!("File not found: {}", path.display());
     }
 
+    // Directory preview: tree + file stats + embedded README if present
+    if path.is_dir() {
+        let md = directory_to_markdown(path);
+        let lines = md
+            .lines()
+            .take(MAX_PREVIEW_LINES)
+            .map(str::to_string)
+            .collect();
+        return Ok(PreviewPayload::Text {
+            path: path.to_path_buf(),
+            lines,
+            raw_lines: None,
+            is_markdown: true,
+            lang: SyntaxLang::Plain,
+            highlight_line: None,
+        });
+    }
+
     let file_name_lower = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -380,7 +753,9 @@ pub fn load_preview_payload(
         return Ok(PreviewPayload::Text {
             path: path.to_path_buf(),
             lines,
+            raw_lines: None,
             is_markdown: true,
+            lang: SyntaxLang::Plain,
             highlight_line: None,
         });
     }
@@ -388,13 +763,18 @@ pub fn load_preview_payload(
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "jfif" | "jpe" | "webp" | "gif" | "bmp" | "ico" | "tif"
         | "tiff" | "avif" | "heic" | "heif" => match decode_image_with_fallbacks(path) {
-            Ok((width, height, rgba)) => Ok(PreviewPayload::Image {
-                cache_id,
-                path: path.to_path_buf(),
-                width,
-                height,
-                rgba,
-            }),
+            Ok((width, height, format_label, rgba)) => {
+                let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                Ok(PreviewPayload::Image {
+                    cache_id,
+                    path: path.to_path_buf(),
+                    width,
+                    height,
+                    file_size,
+                    format_label,
+                    rgba,
+                })
+            }
             Err(reason) => Ok(incompatible_image_payload(path, &reason)),
         },
         "svg" => {
@@ -416,7 +796,35 @@ pub fn load_preview_payload(
             })
         }
         "pdf" => {
-            let md = pdf_to_markdown(path);
+            let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let (md, page_count) = pdf_to_markdown_and_pages(path);
+            let markdown_lines = md
+                .lines()
+                .take(MAX_PREVIEW_LINES)
+                .map(str::to_string)
+                .collect();
+            let page_raster = render_pdf_page(path, 1);
+            Ok(PreviewPayload::Pdf {
+                cache_id,
+                path: path.to_path_buf(),
+                page_count: page_count.max(1),
+                current_page: 1,
+                file_size,
+                page_raster,
+                markdown_lines,
+            })
+        }
+        "csv" | "tsv" => {
+            let delim = if ext == "tsv" { '\t' } else { ',' };
+            let (raw, _) = read_utf8_lossy_bounded(path)?;
+            let raw_lines: Vec<String> = raw
+                .lines()
+                .take(MAX_PREVIEW_LINES)
+                .map(str::to_string)
+                .collect();
+            let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let display_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("table");
+            let md = csv_to_markdown(display_name, file_size, &raw, delim);
             let lines = md
                 .lines()
                 .take(MAX_PREVIEW_LINES)
@@ -425,8 +833,10 @@ pub fn load_preview_payload(
             Ok(PreviewPayload::Text {
                 path: path.to_path_buf(),
                 lines,
+                raw_lines: Some(raw_lines),
                 is_markdown: true,
-                highlight_line: None,
+                lang: SyntaxLang::Plain,
+                highlight_line: line,
             })
         }
         "docx" | "odt" | "doc" | "rtf" | "epub" => {
@@ -439,7 +849,9 @@ pub fn load_preview_payload(
             Ok(PreviewPayload::Text {
                 path: path.to_path_buf(),
                 lines,
+                raw_lines: None,
                 is_markdown: true,
+                lang: SyntaxLang::Plain,
                 highlight_line: None,
             })
         }
@@ -464,17 +876,22 @@ pub fn load_preview_payload(
             Ok(PreviewPayload::Text {
                 path: path.to_path_buf(),
                 lines,
+                raw_lines: None,
                 is_markdown: false,
+                lang: SyntaxLang::Json,
                 highlight_line: line,
             })
         }
         _ => {
             let lines = read_text_lines_bounded(path)?;
             let is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx");
+            let lang = SyntaxLang::from_path_and_lines(path, &lines);
             Ok(PreviewPayload::Text {
                 path: path.to_path_buf(),
                 lines,
+                raw_lines: None,
                 is_markdown,
+                lang,
                 highlight_line: line,
             })
         }
@@ -550,40 +967,84 @@ pub fn error_payload(path: &Path, message: &str) -> PreviewPayload {
     PreviewPayload::Text {
         path: path.to_path_buf(),
         lines: md.lines().map(str::to_string).collect(),
+        raw_lines: None,
         is_markdown: true,
+        lang: SyntaxLang::Plain,
         highlight_line: None,
     }
 }
 
-fn decode_image_with_fallbacks(path: &Path) -> std::result::Result<(u32, u32, Vec<u8>), String> {
+pub fn format_editor_command(editor: &str, path: &Path, line: Option<usize>) -> String {
+    let escaped = path.to_string_lossy().replace('\'', "'\\''");
+    let bin = editor.split_whitespace().next().unwrap_or(editor);
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    let supports_plus_line = matches!(
+        base.as_str(),
+        "vi" | "vim" | "nvim" | "nano" | "micro" | "emacs" | "emacsclient" | "hx" | "helix" | "kak" | "less"
+    );
+    if let Some(ln) = line.filter(|&n| n > 1 && supports_plus_line) {
+        format!("{editor} +{ln} '{escaped}'\r")
+    } else {
+        format!("{editor} '{escaped}'\r")
+    }
+}
+
+fn image_format_label(fmt: Option<ImageFormat>, path: &Path) -> String {
+    match fmt {
+        Some(ImageFormat::Png) => "PNG".to_string(),
+        Some(ImageFormat::Jpeg) => "JPEG".to_string(),
+        Some(ImageFormat::WebP) => "WebP".to_string(),
+        Some(ImageFormat::Gif) => "GIF".to_string(),
+        Some(ImageFormat::Bmp) => "BMP".to_string(),
+        Some(ImageFormat::Ico) => "ICO".to_string(),
+        Some(ImageFormat::Tiff) => "TIFF".to_string(),
+        Some(ImageFormat::Avif) => "AVIF".to_string(),
+        _ => path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_uppercase())
+            .unwrap_or_else(|| "IMAGE".to_string()),
+    }
+}
+
+fn decode_image_with_fallbacks(
+    path: &Path,
+) -> std::result::Result<(u32, u32, String, Vec<u8>), String> {
     // 1. Native decoding using magic-byte format detection (handles e.g. WebP/PNG renamed to .jpg)
     let native_err = match ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
-        Ok(reader) => match reader.into_decoder() {
-            Ok(mut decoder) => {
-                let orientation = decoder.orientation().ok();
-                match DynamicImage::from_decoder(decoder) {
-                    Ok(mut dyn_img) => {
-                        if let Some(orient) = orientation {
-                            dyn_img.apply_orientation(orient);
+        Ok(reader) => {
+            let fmt_label = image_format_label(reader.format(), path);
+            match reader.into_decoder() {
+                Ok(mut decoder) => {
+                    let orientation = decoder.orientation().ok();
+                    match DynamicImage::from_decoder(decoder) {
+                        Ok(mut dyn_img) => {
+                            if let Some(orient) = orientation {
+                                dyn_img.apply_orientation(orient);
+                            }
+                            let rgba = dyn_img.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            if w > 0 && h > 0 {
+                                return Ok((w, h, fmt_label, rgba.into_raw()));
+                            }
+                            "Decoded image has zero dimensions".to_string()
                         }
-                        let rgba = dyn_img.to_rgba8();
-                        let (w, h) = rgba.dimensions();
-                        if w > 0 && h > 0 {
-                            return Ok((w, h, rgba.into_raw()));
-                        }
-                        "Decoded image has zero dimensions".to_string()
+                        Err(err) => err.to_string(),
                     }
-                    Err(err) => err.to_string(),
                 }
+                Err(err) => err.to_string(),
             }
-            Err(err) => err.to_string(),
-        },
+        }
         Err(err) => err.to_string(),
     };
 
     // 2. CLI fallbacks for CMYK/YCCK/non-standard JPEGs, AVIF/HEIC/TIFF/BMP, or slightly damaged files
-    if let Some(decoded) = decode_image_cli_fallback(path) {
-        return Ok(decoded);
+    if let Some((w, h, rgba)) = decode_image_cli_fallback(path) {
+        return Ok((w, h, image_format_label(None, path), rgba));
     }
 
     Err(native_err)
@@ -696,9 +1157,221 @@ fn incompatible_image_payload(path: &Path, native_err: &str) -> PreviewPayload {
     PreviewPayload::Text {
         path: path.to_path_buf(),
         lines: md.lines().map(str::to_string).collect(),
+        raw_lines: None,
         is_markdown: true,
+        lang: SyntaxLang::Plain,
         highlight_line: None,
     }
+}
+
+pub fn parse_delimited_row(line: &str, delim: char) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' && current.is_empty() {
+            in_quotes = true;
+        } else if ch == delim {
+            cells.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    cells.push(current.trim().to_string());
+    cells
+}
+
+pub fn csv_to_markdown(display_name: &str, file_size: u64, raw: &str, delim: char) -> String {
+    let mut rows: Vec<Vec<String>> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(501)
+        .map(|l| parse_delimited_row(l, delim))
+        .collect();
+    if rows.is_empty() {
+        return format!(
+            "# {display_name}\n\n> Empty table ({})\n",
+            format_size_human(file_size)
+        );
+    }
+    let col_count = rows
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(1)
+        .clamp(1, 24);
+    for row in &mut rows {
+        row.truncate(col_count);
+        while row.len() < col_count {
+            row.push(String::new());
+        }
+        for cell in row.iter_mut() {
+            if cell.contains('|') {
+                *cell = cell.replace('|', "\\|");
+            }
+        }
+    }
+    let total_non_empty = raw.lines().filter(|l| !l.trim().is_empty()).count();
+    let data_rows = total_non_empty.saturating_sub(1);
+    let kind = if delim == '\t' { "TSV" } else { "CSV" };
+    let mut md = format!(
+        "# {display_name}\n\n> {kind} table · {data_rows} rows × {col_count} columns · {}\n\n",
+        format_size_human(file_size)
+    );
+    md.push_str("| ");
+    md.push_str(&rows[0].join(" | "));
+    md.push_str(" |\n| ");
+    md.push_str(&vec!["---"; col_count].join(" | "));
+    md.push_str(" |\n");
+    for row in rows.iter().skip(1) {
+        md.push_str("| ");
+        md.push_str(&row.join(" | "));
+        md.push_str(" |\n");
+    }
+    if total_non_empty > 501 {
+        md.push_str(&format!("\n> Showing first 500 of {data_rows} rows.\n"));
+    }
+    md
+}
+
+pub fn directory_to_markdown(dir: &Path) -> String {
+    let display_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| dir.display().to_string());
+
+    let mut dirs_count = 0usize;
+    let mut files_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut tree_lines: Vec<String> = Vec::new();
+    let mut readme_path: Option<PathBuf> = None;
+
+    if let Ok(rd) = fs::read_dir(dir) {
+        let mut items: Vec<(bool, String, PathBuf, u64)> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let meta = e.metadata().ok();
+                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or_else(|| p.is_dir());
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                Some((is_dir, name, p, size))
+            })
+            .collect();
+
+        items.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        });
+
+        for (is_dir, name, p, size) in &items {
+            if *is_dir {
+                dirs_count += 1;
+            } else {
+                files_count += 1;
+                total_bytes = total_bytes.saturating_add(*size);
+                if readme_path.is_none()
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "readme.md" | "readme.markdown" | "readme.txt" | "readme"
+                    )
+                {
+                    readme_path = Some(p.clone());
+                }
+            }
+        }
+
+        for (is_dir, name, p, size) in items.iter().take(120) {
+            if *is_dir {
+                tree_lines.push(format!("dir   {name}/"));
+                if tree_lines.len() < 120 {
+                    if let Ok(sub_rd) = fs::read_dir(p) {
+                        let mut sub: Vec<(bool, String, u64)> = sub_rd
+                            .filter_map(|e| e.ok())
+                            .filter_map(|e| {
+                                let sn = e.file_name().to_string_lossy().into_owned();
+                                if sn.starts_with('.') {
+                                    return None;
+                                }
+                                let sm = e.metadata().ok();
+                                let sd = sm.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                                let ss = sm.as_ref().map(|m| m.len()).unwrap_or(0);
+                                Some((sd, sn, ss))
+                            })
+                            .collect();
+                        sub.sort_by(|a, b| {
+                            b.0.cmp(&a.0)
+                                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+                        });
+                        for (sd, sn, ss) in sub.iter().take(12) {
+                            if tree_lines.len() >= 120 {
+                                break;
+                            }
+                            if *sd {
+                                tree_lines.push(format!("  ├─  {sn}/"));
+                            } else {
+                                tree_lines.push(format!(
+                                    "  ├─  {:>9}  {sn}",
+                                    format_size_human(*ss)
+                                ));
+                            }
+                        }
+                        if sub.len() > 12 && tree_lines.len() < 120 {
+                            tree_lines.push(format!("  └─  ... ({} more)", sub.len() - 12));
+                        }
+                    }
+                }
+            } else {
+                tree_lines.push(format!("file  {:>9}  {name}", format_size_human(*size)));
+            }
+        }
+    }
+
+    let mut md = format!(
+        "# Directory: {display_name}/\n\n> {dirs_count} folders · {files_count} files · {} (top-level)\n\n```text\n",
+        format_size_human(total_bytes)
+    );
+    if tree_lines.is_empty() {
+        md.push_str("(empty directory)\n");
+    } else {
+        for line in &tree_lines {
+            md.push_str(line);
+            md.push('\n');
+        }
+    }
+    md.push_str("```\n");
+
+    if let Some(rm) = readme_path {
+        if let Ok((content, _)) = read_utf8_lossy_bounded(&rm) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                md.push_str("\n---\n\n");
+                for line in trimmed.lines().take(400) {
+                    md.push_str(line);
+                    md.push('\n');
+                }
+            }
+        }
+    }
+    md
 }
 
 fn is_media_ext(path: &Path) -> bool {
@@ -742,7 +1415,7 @@ fn is_archive_name(file_name_lower: &str, ext: &str) -> bool {
         )
 }
 
-fn format_size_human(bytes: u64) -> String {
+pub(crate) fn format_size_human(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
@@ -1462,15 +2135,55 @@ fn html_to_markdown(html: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// PDF -> Markdown via pdftotext (poppler-utils) / mutool
+// PDF -> Visual page raster (pdftoppm / mutool) & Markdown via pdftotext
 // ---------------------------------------------------------------------------
 
-fn pdf_to_markdown(path: &Path) -> String {
+fn render_pdf_page(path: &Path, page: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let page_str = page.max(1).to_string();
+    // 1. Poppler pdftoppm (writes PNG directly to stdout when output prefix is omitted)
+    if let Ok(output) = Command::new("pdftoppm")
+        .args(["-png", "-r", "144", "-f", &page_str, "-l", &page_str])
+        .arg(path)
+        .output()
+    {
+        if output.status.success() && !output.stdout.is_empty() {
+            if let Ok(img) = image::load_from_memory(&output.stdout) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                if w > 0 && h > 0 {
+                    return Some((w, h, rgba.into_raw()));
+                }
+            }
+        }
+    }
+
+    // 2. MuPDF mutool fallback
+    if let Ok(output) = Command::new("mutool")
+        .args(["draw", "-F", "png", "-r", "144", "-o", "-"])
+        .arg(path)
+        .arg(&page_str)
+        .output()
+    {
+        if output.status.success() && !output.stdout.is_empty() {
+            if let Ok(img) = image::load_from_memory(&output.stdout) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                if w > 0 && h > 0 {
+                    return Some((w, h, rgba.into_raw()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pdf_to_markdown_and_pages(path: &Path) -> (String, usize) {
     let display_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("document.pdf");
     let size_str = format_size_human(fs::metadata(path).map(|m| m.len()).unwrap_or(0));
 
     let mut title = display_name.to_string();
     let mut meta_parts: Vec<String> = Vec::new();
+    let mut page_count = 0usize;
     if let Some(info) = run_cmd_stdout("pdfinfo", &[], path) {
         for line in info.lines() {
             if let Some(val) = line.strip_prefix("Title:") {
@@ -1485,6 +2198,9 @@ fn pdf_to_markdown(path: &Path) -> String {
                 }
             } else if let Some(val) = line.strip_prefix("Pages:") {
                 let v = val.trim();
+                if let Ok(n) = v.parse::<usize>() {
+                    page_count = n;
+                }
                 if !v.is_empty() {
                     meta_parts.push(format!("{v} pages"));
                 }
@@ -1496,15 +2212,31 @@ fn pdf_to_markdown(path: &Path) -> String {
     let extracted = run_pdf_text_extractor(path);
     match extracted {
         Some(raw_text) if !raw_text.trim().is_empty() => {
-            pdf_text_to_markdown(&title, &meta_parts.join(" · "), &raw_text)
+            if page_count == 0 {
+                page_count = raw_text
+                    .split('\x0c')
+                    .filter(|p| !p.trim().is_empty())
+                    .count()
+                    .max(1);
+            }
+            (
+                pdf_text_to_markdown(&title, &meta_parts.join(" · "), &raw_text),
+                page_count,
+            )
         }
-        Some(_) => format!(
-            "# {title}\n\n> {}\n\n*No selectable text found (this PDF may contain only scanned images).*\n",
-            meta_parts.join(" · ")
+        Some(_) => (
+            format!(
+                "# {title}\n\n> {}\n\n*No selectable text found (this PDF may contain only scanned images).*\n",
+                meta_parts.join(" · ")
+            ),
+            page_count.max(1),
         ),
-        None => format!(
-            "# {title}\n\n> {}\n\nInstall `poppler-utils` (`pdftotext`) or `mupdf-tools` (`mutool`) to preview PDF documents as Markdown.\n",
-            meta_parts.join(" · ")
+        None => (
+            format!(
+                "# {title}\n\n> {}\n\nInstall `poppler-utils` (`pdftotext`/`pdftoppm`) or `mupdf-tools` (`mutool`) to preview PDF documents.\n",
+                meta_parts.join(" · ")
+            ),
+            page_count.max(1),
         ),
     }
 }
@@ -1777,5 +2509,34 @@ mod sv_panel_tests {
             }
             _ => panic!("expected markdown diagnostic notice for corrupted jpg"),
         }
+    }
+
+    #[test]
+    fn converts_csv_and_directory_and_formats_editor_and_diff_hunks() {
+        let md = csv_to_markdown("scores.csv", 128, "Name,Score\n\"Alice, B\",98\nBob,87", ',');
+        assert!(md.contains("| Name | Score |"));
+        assert!(md.contains("| Alice, B | 98 |"));
+
+        let cmd = format_editor_command("nvim", Path::new("/tmp/my file.rs"), Some(42));
+        assert_eq!(cmd, "nvim +42 '/tmp/my file.rs'\r");
+
+        let mut panel = SidePreviewPanel::new(48.0, false);
+        panel.open_inline_text(
+            "patch.diff",
+            "diff --git a/a.rs b/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n@@ -10,2 +10,2 @@\n+more",
+        );
+        assert!(panel.is_diff());
+        assert!(panel.jump_diff_hunk(1));
+        assert_eq!(panel.scroll_line(), 1);
+        assert!(panel.jump_diff_hunk(1));
+        assert_eq!(panel.scroll_line(), 4);
+        assert!(panel.jump_diff_hunk(-1));
+        assert_eq!(panel.scroll_line(), 1);
+
+        panel.open_search();
+        for ch in "new".chars() {
+            panel.push_search_char(ch);
+        }
+        assert_eq!(panel.search_matches(), &[3]);
     }
 }
