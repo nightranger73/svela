@@ -49,6 +49,21 @@ impl TextSelection {
             true
         }
     }
+
+    /// Shifts terminal selection rows upward after scrollback eviction.
+    /// Returns `false` if the entire selection scrolled out of history.
+    pub fn shift_rows_up(&mut self, evicted: usize) -> bool {
+        if self.target != SelectionTarget::Terminal || evicted == 0 {
+            return true;
+        }
+        let max_row = self.anchor.row.max(self.focus.row);
+        if max_row < evicted {
+            return false;
+        }
+        self.anchor.row = self.anchor.row.saturating_sub(evicted);
+        self.focus.row = self.focus.row.saturating_sub(evicted);
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,12 +316,14 @@ fn write_system_clipboard(text: &str, primary: bool) -> bool {
             .stderr(Stdio::null())
             .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                if stdin.write_all(text.as_bytes()).is_ok() {
-                    drop(stdin);
-                    let _ = child.wait();
-                    return true;
-                }
+            let write_ok = if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(text.as_bytes()).is_ok()
+            } else {
+                false
+            };
+            let status_ok = child.wait().map(|s| s.success()).unwrap_or(false);
+            if write_ok && status_ok {
+                return true;
             }
         }
     }
