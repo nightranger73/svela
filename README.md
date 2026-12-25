@@ -8,7 +8,7 @@ A GPU-accelerated minimal Linux terminal emulator written in Rust, tailored for 
 - **Real PTY shell & modern VT emulation**: automatically spawns your default shell (`$SHELL`) or `-e <cmd>`, with 16/256/TrueColor ANSI support, real fontconfig Bold/Italic faces, curly/double/dotted/dashed & colored underlines (`SGR 4:3`, `SGR 58`), Synchronized Output (`DEC 2026`), Kitty Keyboard Protocol (`CSI > u`), 5,000-line scrollback, pixel-exact geometric blocks/braille/box-drawing, OSC 7/8/52/133 shell integration (`svela --init zsh|bash|fish`), Quick Hints keyboard picker, size queries (`CSI 14t/16t/18t`, `TIOCGWINSZ`), and dynamic resize/HiDPI scaling.
 - **Themes, opacity, and blur from config**: 6 built-in themes (`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `kanagawa`, `paper-light`) with premultiplied alpha transparency and instant hot-reload across screen & scrollback.
 - **Full Kitty Graphics Protocol support**: native APC parser (`t=d`, `t=f`, `t=t`, `o=z` zlib, `f=100|32|24`, `a=q|T|t|p|d`, chunking `m=1|0`), capability replies, scrollback-synced placements, and Lanczos3 anti-aliased scaling (works seamlessly with `fastfetch --logo` and `fastfetch --kitty-direct`).
-- **`sv <filename>` side preview panel**: built-in shell helper with Bash, Zsh, and Fish tab completion that opens a resizable partial side overlay (`sv file:line`, `sv -w/--watch`, `cmd | sv`, word wrap via `Alt+W`, instant dismiss via `ESC`) for text/code, Markdown, JSON, PDF, DOCX/ODT/EPUB, ZIP/TAR archives, images, SVG, binary hex dumps, and video frames.
+- **`sv <filename>` side preview panel**: built-in shell helper with Bash, Zsh, and Fish tab completion that opens a resizable partial side overlay (`sv file:line`, `sv -w/--watch`, `cmd | sv`, `sv ./dir`, instant dismiss via `ESC`) featuring lightweight syntax highlighting (Rust, C/C++, Python, JS/TS, Bash, TOML, JSON, YAML, SQL, HTML/CSS), dedicated Diff mode (`git diff | sv`, hunk navigation `n`/`p`), internal search (`/`), go-to-top/bottom (`g`/`G`), tail-follow (`F`), Markdown with aligned GFM tables & clickable links, CSV/TSV tables, visual page-by-page PDF preview (`Alt+M` to toggle Markdown text), image/SVG zoom & pan (`+`/`-`/`0` + drag) with info bar, quick `$EDITOR` open (`e`), DOCX/ODT/EPUB, ZIP/TAR archives, binary hex dumps, and video frames.
 
 ## Linux Build Requirements
 
@@ -48,8 +48,10 @@ svela --init fish | source    # ~/.config/fish/config.fish
 # From inside the shell, open the side preview panel (ESC to close)
 sv README.md
 sv src/main.rs:42
-sv -w ./notes.md
+sv -w ./app.log
 git diff | sv
+sv ./data.csv
+sv ./src
 sv ./screenshot.png
 sv ./manual.pdf
 sv ./demo.mp4
@@ -60,10 +62,14 @@ fastfetch --kitty-direct ./image.png
 
 All core shortcuts can be customized or disabled (`"none"`) under `[keybindings]` in `~/.config/svela/config.toml`:
 
-- `ESC`: close the `sv` side preview panel (or clipboard history / folder tree / search / Quick Hints overlay)
+- `ESC`: close the `sv` side preview panel (or clear `sv` search / close overlays)
 - `Alt + ← / →` or drag left border: resize the `sv` panel
-- `← / →` or `[` / `]`: step through sibling files/media when the `sv` panel is open
-- `Alt + M`: toggle rendered Markdown/SVG preview vs. raw source
+- `← / →` or `[` / `]`: step through sibling files/media (or PDF pages in visual PDF mode) when `sv` is open
+- `/`, `n` / `N`: search inside the active `sv` document (`n`/`p` also jump between `@@` hunks in Diff mode)
+- `g` / `G` / `F`: jump to top / bottom, or toggle live tail-follow mode (great with `sv -w app.log`)
+- `+` / `-` / `0` + drag (or mouse wheel): zoom and pan images, visual SVGs, and PDF pages inside `sv`
+- `e`: open the currently previewed file in `$VISUAL` / `$EDITOR` at the current line
+- `Alt + M`: toggle rendered Markdown/CSV table/SVG/visual PDF vs. text/source view
 - `Alt + W`: toggle word wrap in the `sv` text/Markdown viewer
 - `Alt + T`: toggle the window titlebar at runtime
 - `Ctrl + +` / `Ctrl + -` / `Ctrl + 0`: zoom terminal font size in/out/reset
