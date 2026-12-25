@@ -1,14 +1,23 @@
 use crate::clipboard::GridPoint;
-use crate::config::ThemePalette;
+use crate::config::{KittyConfig, ThemePalette};
 use crate::kitty::{KittyActionOutcome, KittyDirectStore};
 use crate::sv_panel::PreviewCommand;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const MAX_SCROLLBACK_LINES: usize = 5000;
+const MAX_HYPERLINKS: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellColor {
+    DefaultFg,
+    DefaultBg,
+    Ansi(u8),
+    Rgb([u8; 3]),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
@@ -26,8 +35,8 @@ pub enum ClickedTarget {
 #[derive(Debug, Clone, Copy)]
 pub struct Cell {
     pub ch: char,
-    pub fg: [u8; 3],
-    pub bg: Option<[u8; 3]>,
+    pub fg: CellColor,
+    pub bg: Option<CellColor>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -38,10 +47,10 @@ pub struct Cell {
 }
 
 impl Cell {
-    fn blank(fg: [u8; 3]) -> Self {
+    fn blank() -> Self {
         Self {
             ch: ' ',
-            fg,
+            fg: CellColor::DefaultFg,
             bg: None,
             bold: false,
             italic: false,
@@ -61,6 +70,7 @@ pub struct FeedOutcome {
     pub pty_replies: Vec<Vec<u8>>,
     pub osc52_copies: Vec<String>,
     pub command_finished: Option<(i32, Duration)>,
+    pub evicted_scrollback_rows: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +100,8 @@ struct SavedScreen {
 struct SavedCursorState {
     x: usize,
     y: usize,
-    fg: [u8; 3],
-    bg: Option<[u8; 3]>,
+    fg: CellColor,
+    bg: Option<CellColor>,
     bold: bool,
     italic: bool,
     underline: bool,
@@ -123,15 +133,18 @@ pub struct TerminalGrid {
     saved_cursor: SavedCursorState,
     last_char: char,
     palette: ThemePalette,
-    cur_fg: [u8; 3],
-    cur_bg: Option<[u8; 3]>,
+    cur_fg: CellColor,
+    cur_bg: Option<CellColor>,
     cur_bold: bool,
     cur_italic: bool,
     cur_underline: bool,
     cur_dim: bool,
     cur_strikethrough: bool,
     cur_inverse: bool,
-    hyperlinks: Vec<String>,
+    hyperlinks: HashMap<u32, String>,
+    hyperlink_by_uri: HashMap<String, u32>,
+    hyperlink_order: VecDeque<u32>,
+    next_hyperlink_id: u32,
     cur_hyperlink: Option<u32>,
     prompt_rows: Vec<usize>,
     cmd_output_start: Option<usize>,
@@ -149,7 +162,7 @@ impl TerminalGrid {
         Self {
             cols,
             rows,
-            cells: vec![Cell::blank(palette.fg); cols * rows],
+            cells: vec![Cell::blank(); cols * rows],
             scrollback: VecDeque::with_capacity(512),
             scroll_offset: 0,
             alt_screen: None,
@@ -169,7 +182,7 @@ impl TerminalGrid {
             saved_cursor: SavedCursorState {
                 x: 0,
                 y: 0,
-                fg: palette.fg,
+                fg: CellColor::DefaultFg,
                 bg: None,
                 bold: false,
                 italic: false,
@@ -180,7 +193,7 @@ impl TerminalGrid {
             },
             last_char: ' ',
             palette,
-            cur_fg: palette.fg,
+            cur_fg: CellColor::DefaultFg,
             cur_bg: None,
             cur_bold: false,
             cur_italic: false,
@@ -188,7 +201,10 @@ impl TerminalGrid {
             cur_dim: false,
             cur_strikethrough: false,
             cur_inverse: false,
-            hyperlinks: Vec::new(),
+            hyperlinks: HashMap::new(),
+            hyperlink_by_uri: HashMap::new(),
+            hyperlink_order: VecDeque::new(),
+            next_hyperlink_id: 1,
             cur_hyperlink: None,
             prompt_rows: Vec::new(),
             cmd_output_start: None,
@@ -201,16 +217,24 @@ impl TerminalGrid {
     }
 
     pub fn set_palette(&mut self, palette: ThemePalette) {
-        let old_fg = self.palette.fg;
         self.palette = palette;
-        if self.cur_fg == old_fg {
-            self.cur_fg = palette.fg;
+    }
+
+    pub fn resolve_color(&self, color: CellColor) -> [u8; 3] {
+        match color {
+            CellColor::DefaultFg => self.palette.fg,
+            CellColor::DefaultBg => self.palette.bg,
+            CellColor::Ansi(idx) => self.ansi256(idx),
+            CellColor::Rgb(rgb) => rgb,
         }
-        for cell in &mut self.cells {
-            if cell.fg == old_fg {
-                cell.fg = palette.fg;
-            }
-        }
+    }
+
+    pub fn cell_fg(&self, cell: &Cell) -> [u8; 3] {
+        self.resolve_color(cell.fg)
+    }
+
+    pub fn cell_bg(&self, cell: &Cell) -> Option<[u8; 3]> {
+        cell.bg.map(|c| self.resolve_color(c))
     }
 
     fn blank_cell(&self) -> Cell {
@@ -221,7 +245,7 @@ impl TerminalGrid {
         };
         Cell {
             ch: ' ',
-            fg: self.palette.fg,
+            fg: CellColor::DefaultFg,
             bg,
             bold: false,
             italic: false,
@@ -434,7 +458,7 @@ impl TerminalGrid {
     }
 
     pub fn hyperlink_url(&self, id: u32) -> Option<&str> {
-        self.hyperlinks.get(id as usize).map(String::as_str)
+        self.hyperlinks.get(&id).map(String::as_str)
     }
 
     pub fn url_or_path_at(&self, abs_row: usize, col: usize) -> Option<ClickedTarget> {
@@ -565,7 +589,7 @@ impl TerminalGrid {
                 .cells
                 .get(row * self.cols + col)
                 .copied()
-                .unwrap_or_else(|| Cell::blank(self.palette.fg));
+                .unwrap_or_else(Cell::blank);
         }
         let hist_len = self.scrollback.len();
         let offset = self.scroll_offset.min(hist_len);
@@ -574,13 +598,13 @@ impl TerminalGrid {
             self.scrollback
                 .get(virt)
                 .and_then(|line| line.get(col).copied())
-                .unwrap_or_else(|| Cell::blank(self.palette.fg))
+                .unwrap_or_else(Cell::blank)
         } else {
             let grid_r = virt - hist_len;
             self.cells
                 .get(grid_r * self.cols + col)
                 .copied()
-                .unwrap_or_else(|| Cell::blank(self.palette.fg))
+                .unwrap_or_else(Cell::blank)
         }
     }
 
@@ -590,7 +614,7 @@ impl TerminalGrid {
         if new_cols == self.cols && new_rows == self.rows {
             return;
         }
-        let mut next = vec![Cell::blank(self.palette.fg); new_cols * new_rows];
+        let mut next = vec![Cell::blank(); new_cols * new_rows];
         let copy_rows = self.rows.min(new_rows);
         let copy_cols = self.cols.min(new_cols);
         for r in 0..copy_rows {
@@ -618,7 +642,7 @@ impl TerminalGrid {
         let saved = SavedScreen {
             cells: std::mem::replace(
                 &mut self.cells,
-                vec![Cell::blank(self.palette.fg); self.cols * self.rows],
+                vec![Cell::blank(); self.cols * self.rows],
             ),
             cols: self.cols,
             rows: self.rows,
@@ -639,12 +663,13 @@ impl TerminalGrid {
         self.pending_wrap = false;
     }
 
-    fn leave_alt_screen(&mut self, restore_cursor: bool) {
+    fn leave_alt_screen(&mut self, restore_cursor: bool, kitty: &mut KittyDirectStore) {
+        kitty.clear_placements(true);
         if let Some(saved) = self.alt_screen.take() {
             if saved.cols == self.cols && saved.rows == self.rows {
                 self.cells = saved.cells;
             } else {
-                let mut resized = vec![Cell::blank(self.palette.fg); self.cols * self.rows];
+                let mut resized = vec![Cell::blank(); self.cols * self.rows];
                 let copy_rows = saved.rows.min(self.rows);
                 let copy_cols = saved.cols.min(self.cols);
                 for r in 0..copy_rows {
@@ -676,11 +701,11 @@ impl TerminalGrid {
         kitty: &mut KittyDirectStore,
         cell_w: usize,
         cell_h: usize,
-        max_inline_height_px: usize,
+        kitty_cfg: &KittyConfig,
     ) -> FeedOutcome {
         let mut outcome = FeedOutcome::default();
         for &b in bytes {
-            self.process_byte(b, kitty, cell_w, cell_h, max_inline_height_px, &mut outcome);
+            self.process_byte(b, kitty, cell_w, cell_h, kitty_cfg, &mut outcome);
         }
         outcome
     }
@@ -691,7 +716,7 @@ impl TerminalGrid {
         kitty: &mut KittyDirectStore,
         cell_w: usize,
         cell_h: usize,
-        max_inline_height_px: usize,
+        kitty_cfg: &KittyConfig,
         outcome: &mut FeedOutcome,
     ) {
         match self.state {
@@ -703,7 +728,7 @@ impl TerminalGrid {
                             let chars: Vec<char> = s.chars().collect();
                             self.utf8_buf.clear();
                             for ch in chars {
-                                self.put_char(ch, kitty);
+                                self.put_char(ch, kitty, outcome);
                             }
                         } else if self.utf8_buf.len() >= 4 {
                             self.utf8_buf.clear();
@@ -722,7 +747,7 @@ impl TerminalGrid {
                     }
                     b'\n' | 0x0b | 0x0c => {
                         self.pending_wrap = false;
-                        self.line_feed(kitty);
+                        self.line_feed(kitty, outcome);
                     }
                     0x08 => {
                         self.pending_wrap = false;
@@ -734,7 +759,7 @@ impl TerminalGrid {
                         self.cursor_x = next_tab.min(self.cols.saturating_sub(1));
                     }
                     0x07 | 0x00 => {}
-                    0x20..=0x7e => self.put_char(b as char, kitty),
+                    0x20..=0x7e => self.put_char(b as char, kitty, outcome),
                     0xc0..=0xf7 => self.utf8_buf.push(b),
                     _ => {}
                 }
@@ -765,13 +790,13 @@ impl TerminalGrid {
                 }
                 b'D' => {
                     self.pending_wrap = false;
-                    self.line_feed(kitty);
+                    self.line_feed(kitty, outcome);
                     self.state = ParserState::Ground;
                 }
                 b'E' => {
                     self.cursor_x = 0;
                     self.pending_wrap = false;
-                    self.line_feed(kitty);
+                    self.line_feed(kitty, outcome);
                     self.state = ParserState::Ground;
                 }
                 b'M' => {
@@ -792,6 +817,7 @@ impl TerminalGrid {
                     self.cur_hyperlink = None;
                     self.reset_style();
                     self.clear_all(kitty);
+                    kitty.clear_all_placements();
                     self.cursor_x = 0;
                     self.cursor_y = 0;
                     self.pending_wrap = false;
@@ -803,7 +829,13 @@ impl TerminalGrid {
                 self.state = ParserState::Ground;
             }
             ParserState::Csi => {
-                if (0x40..=0x7e).contains(&b) {
+                if b == 0x1b {
+                    self.buf.clear();
+                    self.state = ParserState::Escape;
+                } else if b == 0x18 || b == 0x1a {
+                    self.buf.clear();
+                    self.state = ParserState::Ground;
+                } else if (0x40..=0x7e).contains(&b) {
                     let seq = String::from_utf8_lossy(&self.buf).to_string();
                     self.buf.clear();
                     self.state = ParserState::Ground;
@@ -820,6 +852,10 @@ impl TerminalGrid {
                     self.handle_osc(&seq, outcome);
                 }
                 0x1b => self.state = ParserState::OscEsc,
+                0x18 | 0x1a => {
+                    self.buf.clear();
+                    self.state = ParserState::Ground;
+                }
                 _ => {
                     // Allow up to 128 KB so OSC 52 clipboard payloads fit cleanly
                     if self.buf.len() < 131_072 {
@@ -840,6 +876,10 @@ impl TerminalGrid {
             }
             ParserState::Apc => match b {
                 0x1b => self.state = ParserState::ApcEsc,
+                0x18 | 0x1a => {
+                    self.buf.clear();
+                    self.state = ParserState::Ground;
+                }
                 _ => {
                     if self.buf.len() < 16 * 1024 * 1024 {
                         self.buf.push(b);
@@ -863,7 +903,8 @@ impl TerminalGrid {
                             self.rows,
                             cell_w,
                             cell_h,
-                            max_inline_height_px,
+                            kitty_cfg,
+                            self.in_alt_screen(),
                         );
                         if let Some(reply) = res.reply {
                             outcome.pty_replies.push(reply);
@@ -876,7 +917,7 @@ impl TerminalGrid {
                         {
                             if move_cursor && rows_occupied > 0 {
                                 for _ in 0..rows_occupied.saturating_sub(1) {
-                                    self.line_feed(kitty);
+                                    self.line_feed(kitty, outcome);
                                 }
                                 let next_x = start_col.saturating_add(cols_occupied);
                                 if next_x >= self.cols {
@@ -926,7 +967,22 @@ impl TerminalGrid {
         self.pending_wrap = false;
     }
 
-    fn put_char(&mut self, ch: char, kitty: &mut KittyDirectStore) {
+    fn clear_wide_overlap(&mut self, row: usize, col: usize) {
+        let base = row * self.cols;
+        let idx = base + col;
+        if idx >= self.cells.len() {
+            return;
+        }
+        let blank = self.blank_cell();
+        if self.cells[idx].continuation && col > 0 {
+            self.cells[idx - 1] = blank;
+        }
+        if col + 1 < self.cols && idx + 1 < self.cells.len() && self.cells[idx + 1].continuation {
+            self.cells[idx + 1] = blank;
+        }
+    }
+
+    fn put_char(&mut self, ch: char, kitty: &mut KittyDirectStore, outcome: &mut FeedOutcome) {
         let width = char_display_width(ch);
         if width == 0 {
             return;
@@ -935,18 +991,23 @@ impl TerminalGrid {
 
         if self.pending_wrap {
             self.cursor_x = 0;
-            self.line_feed(kitty);
+            self.line_feed(kitty, outcome);
             self.pending_wrap = false;
         }
 
         if width == 2 && self.cursor_x + 1 >= self.cols {
             self.cursor_x = 0;
-            self.line_feed(kitty);
+            self.line_feed(kitty, outcome);
+        }
+
+        self.clear_wide_overlap(self.cursor_y, self.cursor_x);
+        if width == 2 && self.cursor_x + 1 < self.cols {
+            self.clear_wide_overlap(self.cursor_y, self.cursor_x + 1);
         }
 
         let idx = self.cursor_y * self.cols + self.cursor_x;
         let (fg, bg) = if self.cur_inverse {
-            (self.cur_bg.unwrap_or(self.palette.bg), Some(self.cur_fg))
+            (self.cur_bg.unwrap_or(CellColor::DefaultBg), Some(self.cur_fg))
         } else {
             (self.cur_fg, self.cur_bg)
         };
@@ -987,9 +1048,9 @@ impl TerminalGrid {
         }
     }
 
-    fn line_feed(&mut self, kitty: &mut KittyDirectStore) {
+    fn line_feed(&mut self, kitty: &mut KittyDirectStore, outcome: &mut FeedOutcome) {
         if self.cursor_y == self.scroll_bottom {
-            self.scroll_region_up(self.scroll_top, self.scroll_bottom, 1, kitty);
+            self.scroll_region_up(self.scroll_top, self.scroll_bottom, 1, kitty, outcome);
         } else if self.cursor_y + 1 < self.rows {
             self.cursor_y += 1;
         }
@@ -1009,6 +1070,7 @@ impl TerminalGrid {
         bottom: usize,
         n: usize,
         kitty: &mut KittyDirectStore,
+        outcome: &mut FeedOutcome,
     ) {
         if self.rows == 0 || top > bottom || bottom >= self.rows {
             return;
@@ -1033,6 +1095,8 @@ impl TerminalGrid {
                 }
             }
             if evicted > 0 {
+                outcome.evicted_scrollback_rows =
+                    outcome.evicted_scrollback_rows.saturating_add(evicted);
                 self.prompt_rows.retain_mut(|r| {
                     if *r >= evicted {
                         *r -= evicted;
@@ -1052,7 +1116,9 @@ impl TerminalGrid {
             if self.scroll_offset > 0 {
                 self.scroll_offset = (self.scroll_offset + n).min(self.scrollback.len());
             }
-            kitty.scroll_up(n);
+            kitty.scroll_up(n, false);
+        } else if self.in_alt_screen() && top == 0 && bottom + 1 == self.rows {
+            kitty.scroll_up(n, true);
         }
 
         let blank = self.blank_cell();
@@ -1064,9 +1130,7 @@ impl TerminalGrid {
         }
         let clear_start = (bottom + 1 - n) * self.cols;
         let clear_end = (bottom + 1) * self.cols;
-        for cell in &mut self.cells[clear_start..clear_end] {
-            *cell = blank;
-        }
+        self.cells[clear_start..clear_end].fill(blank);
     }
 
     fn scroll_region_down(&mut self, top: usize, bottom: usize, n: usize) {
@@ -1088,17 +1152,13 @@ impl TerminalGrid {
         }
         let clear_start = top * self.cols;
         let clear_end = (top + n) * self.cols;
-        for cell in &mut self.cells[clear_start..clear_end] {
-            *cell = blank;
-        }
+        self.cells[clear_start..clear_end].fill(blank);
     }
 
     fn clear_all(&mut self, kitty: &mut KittyDirectStore) {
         let blank = self.blank_cell();
-        for cell in &mut self.cells {
-            *cell = blank;
-        }
-        kitty.clear_placements();
+        self.cells.fill(blank);
+        kitty.clear_placements(self.in_alt_screen());
     }
 
     fn handle_osc(&mut self, seq: &str, outcome: &mut FeedOutcome) {
@@ -1116,6 +1176,15 @@ impl TerminalGrid {
                     line: None,
                     watch: true,
                 });
+            } else if let Some(after) = rest.strip_prefix("open-watch-line;") {
+                if let Some((line_str, path)) = after.split_once(';') {
+                    let line = line_str.trim().parse::<usize>().ok().filter(|&n| n > 0);
+                    outcome.sv_commands.push(PreviewCommand::Open {
+                        path: PathBuf::from(path.trim()),
+                        line,
+                        watch: true,
+                    });
+                }
             } else if let Some(after) = rest.strip_prefix("open-line;") {
                 if let Some((line_str, path)) = after.split_once(';') {
                     let line = line_str.trim().parse::<usize>().ok().filter(|&n| n > 0);
@@ -1137,10 +1206,9 @@ impl TerminalGrid {
                 let payload = b64.trim();
                 // Ignore "?" read queries for security (never leak local clipboard to remote PTY)
                 if !payload.is_empty() && payload != "?" {
-                    if let Some(bytes) = STANDARD
+                    if let Ok(bytes) = STANDARD
                         .decode(payload)
                         .or_else(|_| STANDARD_NO_PAD.decode(payload.trim_end_matches('=')))
-                        .ok()
                     {
                         if let Ok(text) = String::from_utf8(bytes) {
                             if !text.is_empty() {
@@ -1153,23 +1221,29 @@ impl TerminalGrid {
             return;
         }
 
-        // OSC 8: Hyperlinks (ESC ] 8 ; params ; uri ST)
+        // OSC 8: Hyperlinks (ESC ] 8 ; params ; uri ST) with monotonic IDs (never recycled)
         if let Some(rest) = seq.strip_prefix("8;") {
             if let Some((_params, uri)) = rest.split_once(';') {
                 let uri = uri.trim();
                 if uri.is_empty() {
                     self.cur_hyperlink = None;
+                } else if let Some(&existing_id) = self.hyperlink_by_uri.get(uri) {
+                    self.cur_hyperlink = Some(existing_id);
                 } else {
-                    if let Some(existing) = self.hyperlinks.iter().position(|u| u == uri) {
-                        self.cur_hyperlink = Some(existing as u32);
-                    } else {
-                        if self.hyperlinks.len() >= 1024 {
-                            self.hyperlinks.clear();
+                    while self.hyperlink_order.len() >= MAX_HYPERLINKS {
+                        if let Some(old_id) = self.hyperlink_order.pop_front() {
+                            if let Some(old_uri) = self.hyperlinks.remove(&old_id) {
+                                self.hyperlink_by_uri.remove(&old_uri);
+                            }
                         }
-                        let id = self.hyperlinks.len() as u32;
-                        self.hyperlinks.push(uri.to_string());
-                        self.cur_hyperlink = Some(id);
                     }
+                    let id = self.next_hyperlink_id;
+                    self.next_hyperlink_id = self.next_hyperlink_id.wrapping_add(1).max(1);
+                    let owned = uri.to_string();
+                    self.hyperlinks.insert(id, owned.clone());
+                    self.hyperlink_by_uri.insert(owned, id);
+                    self.hyperlink_order.push_back(id);
+                    self.cur_hyperlink = Some(id);
                 }
             }
             return;
@@ -1296,14 +1370,14 @@ impl TerminalGrid {
                             if enable {
                                 self.enter_alt_screen(false);
                             } else {
-                                self.leave_alt_screen(false);
+                                self.leave_alt_screen(false, kitty);
                             }
                         }
                         1049 => {
                             if enable {
                                 self.enter_alt_screen(true);
                             } else {
-                                self.leave_alt_screen(true);
+                                self.leave_alt_screen(true, kitty);
                             }
                         }
                         1000 | 1002 | 1003 => {
@@ -1329,7 +1403,9 @@ impl TerminalGrid {
         if is_secondary {
             match action {
                 'c' => outcome.pty_replies.push(b"\x1b[>1;10;0c".to_vec()),
-                'q' => outcome.pty_replies.push(b"\x1bP>|svela 0.2.0\x1b\\".to_vec()),
+                'q' => outcome
+                    .pty_replies
+                    .push(format!("\x1bP>|svela {}\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()),
                 _ => {}
             }
             return;
@@ -1425,13 +1501,13 @@ impl TerminalGrid {
             'M' => {
                 self.pending_wrap = false;
                 if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom {
-                    self.scroll_region_up(self.cursor_y, self.scroll_bottom, p0.max(1), kitty);
+                    self.scroll_region_up(self.cursor_y, self.scroll_bottom, p0.max(1), kitty, outcome);
                     self.cursor_x = 0;
                 }
             }
             'S' => {
                 self.pending_wrap = false;
-                self.scroll_region_up(self.scroll_top, self.scroll_bottom, p0.max(1), kitty);
+                self.scroll_region_up(self.scroll_top, self.scroll_bottom, p0.max(1), kitty, outcome);
             }
             'T' => {
                 self.pending_wrap = false;
@@ -1443,7 +1519,7 @@ impl TerminalGrid {
                 let count = p0.max(1).min(self.cols * 2);
                 let ch = self.last_char;
                 for _ in 0..count {
-                    self.put_char(ch, kitty);
+                    self.put_char(ch, kitty, outcome);
                 }
             }
             'J' => {
@@ -1459,15 +1535,11 @@ impl TerminalGrid {
                     }
                     0 => {
                         let start = (self.cursor_y * self.cols + self.cursor_x).min(self.cells.len());
-                        for c in &mut self.cells[start..] {
-                            *c = blank;
-                        }
+                        self.cells[start..].fill(blank);
                     }
                     1 => {
                         let end = (self.cursor_y * self.cols + self.cursor_x + 1).min(self.cells.len());
-                        for c in &mut self.cells[..end] {
-                            *c = blank;
-                        }
+                        self.cells[..end].fill(blank);
                     }
                     _ => {}
                 }
@@ -1480,19 +1552,14 @@ impl TerminalGrid {
                 let cur = (row_start + self.cursor_x).min(row_end);
                 match p0 {
                     0 => {
-                        for c in &mut self.cells[cur..row_end] {
-                            *c = blank;
-                        }
+                        self.cells[cur..row_end].fill(blank);
                     }
                     1 => {
-                        for c in &mut self.cells[row_start..cur] {
-                            *c = blank;
-                        }
+                        let cur_inc = (cur + 1).min(row_end);
+                        self.cells[row_start..cur_inc].fill(blank);
                     }
                     2 => {
-                        for c in &mut self.cells[row_start..row_end] {
-                            *c = blank;
-                        }
+                        self.cells[row_start..row_end].fill(blank);
                     }
                     _ => {}
                 }
@@ -1503,9 +1570,7 @@ impl TerminalGrid {
                 let row_start = self.cursor_y * self.cols;
                 let start = (row_start + self.cursor_x).min(self.cells.len());
                 let end = (start + n).min(row_start + self.cols).min(self.cells.len());
-                for c in &mut self.cells[start..end] {
-                    *c = blank;
-                }
+                self.cells[start..end].fill(blank);
             }
             '@' => {
                 let blank = self.blank_cell();
@@ -1574,12 +1639,12 @@ impl TerminalGrid {
                     (4, m) => self.cur_underline = m > 0,
                     (38, 5) => {
                         if let Some(idx) = parts.get(2).and_then(|s| s.parse::<u8>().ok()) {
-                            self.cur_fg = self.ansi256(idx);
+                            self.cur_fg = CellColor::Ansi(idx);
                         }
                     }
                     (48, 5) => {
                         if let Some(idx) = parts.get(2).and_then(|s| s.parse::<u8>().ok()) {
-                            self.cur_bg = Some(self.ansi256(idx));
+                            self.cur_bg = Some(CellColor::Ansi(idx));
                         }
                     }
                     (38, 2) | (48, 2) => {
@@ -1599,9 +1664,9 @@ impl TerminalGrid {
                             (0, 0, 0)
                         };
                         if code == 38 {
-                            self.cur_fg = [r, g, b];
+                            self.cur_fg = CellColor::Rgb([r, g, b]);
                         } else {
-                            self.cur_bg = Some([r, g, b]);
+                            self.cur_bg = Some(CellColor::Rgb([r, g, b]));
                         }
                     }
                     _ => {}
@@ -1627,36 +1692,36 @@ impl TerminalGrid {
                 24 => self.cur_underline = false,
                 27 => self.cur_inverse = false,
                 29 => self.cur_strikethrough = false,
-                30..=37 => self.cur_fg = self.palette.ansi[val - 30],
-                39 => self.cur_fg = self.palette.fg,
-                40..=47 => self.cur_bg = Some(self.palette.ansi[val - 40]),
+                30..=37 => self.cur_fg = CellColor::Ansi((val - 30) as u8),
+                39 => self.cur_fg = CellColor::DefaultFg,
+                40..=47 => self.cur_bg = Some(CellColor::Ansi((val - 40) as u8)),
                 49 => self.cur_bg = None,
-                90..=97 => self.cur_fg = self.palette.ansi[8 + (val - 90)],
-                100..=107 => self.cur_bg = Some(self.palette.ansi[8 + (val - 100)]),
+                90..=97 => self.cur_fg = CellColor::Ansi((8 + (val - 90)) as u8),
+                100..=107 => self.cur_bg = Some(CellColor::Ansi((8 + (val - 100)) as u8)),
                 38 if i + 2 < tokens.len() && tokens[i + 1] == "5" => {
                     let idx = tokens[i + 2].parse::<u8>().unwrap_or(0);
-                    self.cur_fg = self.ansi256(idx);
+                    self.cur_fg = CellColor::Ansi(idx);
                     i += 2;
                 }
                 48 if i + 2 < tokens.len() && tokens[i + 1] == "5" => {
                     let idx = tokens[i + 2].parse::<u8>().unwrap_or(0);
-                    self.cur_bg = Some(self.ansi256(idx));
+                    self.cur_bg = Some(CellColor::Ansi(idx));
                     i += 2;
                 }
                 38 if i + 4 < tokens.len() && tokens[i + 1] == "2" => {
-                    self.cur_fg = [
-                        tokens[i + 2].parse::<u8>().unwrap_or(0),
-                        tokens[i + 3].parse::<u8>().unwrap_or(0),
-                        tokens[i + 4].parse::<u8>().unwrap_or(0),
-                    ];
-                    i += 4;
-                }
-                48 if i + 4 < tokens.len() && tokens[i + 1] == "2" => {
-                    self.cur_bg = Some([
+                    self.cur_fg = CellColor::Rgb([
                         tokens[i + 2].parse::<u8>().unwrap_or(0),
                         tokens[i + 3].parse::<u8>().unwrap_or(0),
                         tokens[i + 4].parse::<u8>().unwrap_or(0),
                     ]);
+                    i += 4;
+                }
+                48 if i + 4 < tokens.len() && tokens[i + 1] == "2" => {
+                    self.cur_bg = Some(CellColor::Rgb([
+                        tokens[i + 2].parse::<u8>().unwrap_or(0),
+                        tokens[i + 3].parse::<u8>().unwrap_or(0),
+                        tokens[i + 4].parse::<u8>().unwrap_or(0),
+                    ]));
                     i += 4;
                 }
                 _ => {}
@@ -1666,7 +1731,7 @@ impl TerminalGrid {
     }
 
     fn reset_style(&mut self) {
-        self.cur_fg = self.palette.fg;
+        self.cur_fg = CellColor::DefaultFg;
         self.cur_bg = None;
         self.cur_bold = false;
         self.cur_italic = false;
@@ -1763,15 +1828,16 @@ mod tests {
     fn renders_shell_prompt_and_osc_sv() {
         let mut grid = TerminalGrid::new(40, 10, ThemePreset::TokyoNight.palette());
         let mut kitty = KittyDirectStore::default();
+        let kitty_cfg = KittyConfig::default();
         let out = grid.feed(
             b"\x1b[38:2::120:200:80mdev@linux\x1b[0m $ \x1b]777;sv;open-line;42;/tmp/a.rs\x07",
             &mut kitty,
             9,
             20,
-            260,
+            &kitty_cfg,
         );
         assert_eq!(grid.cells[0].ch, 'd');
-        assert_eq!(grid.cells[0].fg, [120, 200, 80]);
+        assert_eq!(grid.cell_fg(&grid.cells[0]), [120, 200, 80]);
         assert_eq!(grid.cells[10].ch, '$');
         assert_eq!(out.sv_commands.len(), 1);
         assert_eq!(
@@ -1788,12 +1854,13 @@ mod tests {
     fn supports_sgr_styles_cursor_shapes_mouse_and_osc52_8_133() {
         let mut grid = TerminalGrid::new(40, 6, ThemePreset::TokyoNight.palette());
         let mut kitty = KittyDirectStore::default();
+        let kitty_cfg = KittyConfig::default();
         let out = grid.feed(
             b"\x1b[3;4;2;9mA\x1b[0m\x1b[5 q\x1b[?1002;1006h\x1b]52;c;aGVsbG8=\x07\x1b]8;;https://example.com\x07Link\x1b]8;;\x07",
             &mut kitty,
             9,
             19,
-            260,
+            &kitty_cfg,
         );
         assert!(grid.cells[0].italic);
         assert!(grid.cells[0].underline);
@@ -1814,12 +1881,13 @@ mod tests {
     fn responds_to_cell_size_and_kitty_query() {
         let mut grid = TerminalGrid::new(80, 24, ThemePreset::TokyoNight.palette());
         let mut kitty = KittyDirectStore::default();
+        let kitty_cfg = KittyConfig::default();
         let out = grid.feed(
             b"\x1b[16t\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
             &mut kitty,
             9,
             19,
-            260,
+            &kitty_cfg,
         );
         assert_eq!(out.pty_replies.len(), 2);
         assert_eq!(out.pty_replies[0], b"\x1b[6;19;9t");
@@ -1830,7 +1898,8 @@ mod tests {
     fn preserves_scrollback_and_scroll_offset() {
         let mut grid = TerminalGrid::new(20, 4, ThemePreset::TokyoNight.palette());
         let mut kitty = KittyDirectStore::default();
-        grid.feed(b"L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6", &mut kitty, 9, 19, 260);
+        let kitty_cfg = KittyConfig::default();
+        grid.feed(b"L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6", &mut kitty, 9, 19, &kitty_cfg);
         assert_eq!(grid.scrollback_len(), 2);
         assert_eq!(grid.visible_cell(0, 0).ch, 'L');
         assert_eq!(grid.visible_cell(0, 1).ch, '3');
@@ -1844,26 +1913,27 @@ mod tests {
     fn supports_nano_scroll_region_insert_delete_and_alt_screen() {
         let mut grid = TerminalGrid::new(20, 6, ThemePreset::TokyoNight.palette());
         let mut kitty = KittyDirectStore::default();
-        grid.feed(b"shell>", &mut kitty, 9, 19, 260);
+        let kitty_cfg = KittyConfig::default();
+        grid.feed(b"shell>", &mut kitty, 9, 19, &kitty_cfg);
         grid.feed(
             b"\x1b[?1049h\x1b[1;1HHEADER\x1b[2;1HAAA\x1b[3;1HBBB\x1b[6;1HFOOTER",
             &mut kitty,
             9,
             19,
-            260,
+            &kitty_cfg,
         );
-        grid.feed(b"\x1b[2;5r\x1b[3;1H\x1b[1LNEW", &mut kitty, 9, 19, 260);
+        grid.feed(b"\x1b[2;5r\x1b[3;1H\x1b[1LNEW", &mut kitty, 9, 19, &kitty_cfg);
         assert_eq!(grid.visible_cell(0, 0).ch, 'H');
         assert_eq!(grid.visible_cell(1, 0).ch, 'A');
         assert_eq!(grid.visible_cell(2, 0).ch, 'N');
         assert_eq!(grid.visible_cell(3, 0).ch, 'B');
         assert_eq!(grid.visible_cell(5, 0).ch, 'F');
 
-        grid.feed(b"\x1b[3;1H\x1b[1M", &mut kitty, 9, 19, 260);
+        grid.feed(b"\x1b[3;1H\x1b[1M", &mut kitty, 9, 19, &kitty_cfg);
         assert_eq!(grid.visible_cell(2, 0).ch, 'B');
         assert_eq!(grid.visible_cell(5, 0).ch, 'F');
 
-        grid.feed(b"\x1b[?1049l", &mut kitty, 9, 19, 260);
+        grid.feed(b"\x1b[?1049l", &mut kitty, 9, 19, &kitty_cfg);
         assert_eq!(grid.visible_cell(0, 0).ch, 's');
     }
 
@@ -1871,14 +1941,50 @@ mod tests {
     fn extracts_selection_and_tracks_bracketed_paste() {
         let mut grid = TerminalGrid::new(20, 4, ThemePreset::TokyoNight.palette());
         let mut kitty = KittyDirectStore::default();
-        grid.feed(b"\x1b[?2004hhello world\r\nsecond line", &mut kitty, 9, 19, 260);
+        let kitty_cfg = KittyConfig::default();
+        grid.feed(b"\x1b[?2004hhello world\r\nsecond line", &mut kitty, 9, 19, &kitty_cfg);
         assert!(grid.bracketed_paste);
         let text = grid.extract_selection(
             GridPoint { row: 0, col: 6 },
             GridPoint { row: 1, col: 5 },
         );
         assert_eq!(text, "world\nsecond");
-        grid.feed(b"\x1b[?2004l", &mut kitty, 9, 19, 260);
+        grid.feed(b"\x1b[?2004l", &mut kitty, 9, 19, &kitty_cfg);
         assert!(!grid.bracketed_paste);
+    }
+
+    #[test]
+    fn el1_clears_cursor_cell_and_palette_updates_scrollback() {
+        let mut grid = TerminalGrid::new(20, 4, ThemePreset::TokyoNight.palette());
+        let mut kitty = KittyDirectStore::default();
+        let kitty_cfg = KittyConfig::default();
+        grid.feed(b"ABCDE\x1b[1;3H\x1b[1K", &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(grid.cells[0].ch, ' ');
+        assert_eq!(grid.cells[1].ch, ' ');
+        assert_eq!(grid.cells[2].ch, ' ');
+        assert_eq!(grid.cells[3].ch, 'D');
+
+        grid.set_palette(ThemePreset::PaperLight.palette());
+        assert_eq!(
+            grid.cell_fg(&grid.cells[3]),
+            ThemePreset::PaperLight.palette().fg
+        );
+    }
+
+    #[test]
+    fn wide_char_overwrite_and_csi_esc_recovery() {
+        let mut grid = TerminalGrid::new(20, 4, ThemePreset::TokyoNight.palette());
+        let mut kitty = KittyDirectStore::default();
+        let kitty_cfg = KittyConfig::default();
+        // Write a 2-column CJK char at col 0..2, then overwrite col 1 with 'X'
+        grid.feed("中\x1b[1;2HX".as_bytes(), &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(grid.cells[0].ch, ' ');
+        assert!(!grid.cells[0].continuation);
+        assert_eq!(grid.cells[1].ch, 'X');
+        assert!(!grid.cells[1].continuation);
+
+        // Interleaved ESC inside incomplete CSI should start a fresh escape sequence
+        grid.feed(b"\x1b[12\x1b[1;1HZ", &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(grid.cells[0].ch, 'Z');
     }
 }
