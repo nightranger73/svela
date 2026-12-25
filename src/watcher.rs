@@ -34,6 +34,7 @@ mod imp {
     const IN_CREATE: u32 = 0x0000_0100;
     const IN_DELETE_SELF: u32 = 0x0000_0400;
     const IN_MOVE_SELF: u32 = 0x0000_0800;
+    const IN_IGNORED: u32 = 0x0000_8000;
 
     const DIR_WATCH_MASK: u32 =
         IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE_SELF | IN_MOVE_SELF;
@@ -68,12 +69,6 @@ mod imp {
         fn close(fd: c_int) -> c_int;
     }
 
-    struct WatchState {
-        sv_path: Option<PathBuf>,
-        sv_dirty: bool,
-        shutdown: bool,
-    }
-
     #[derive(Clone)]
     struct TargetWatch {
         dir: PathBuf,
@@ -81,9 +76,18 @@ mod imp {
         wd: Option<c_int>,
     }
 
+    struct WatchState {
+        config_watch: Option<TargetWatch>,
+        config_parent_wd: Option<c_int>,
+        sv_path: Option<PathBuf>,
+        sv_watch: Option<TargetWatch>,
+        shutdown: bool,
+    }
+
     pub struct FileWatcher {
-        state: Arc<Mutex<WatchState>>,
+        inotify_fd: c_int,
         wake_tx: c_int,
+        state: Arc<Mutex<WatchState>>,
         handle: Option<JoinHandle<()>>,
     }
 
@@ -108,9 +112,26 @@ mod imp {
             let wake_rx = pipe_fds[0];
             let wake_tx = pipe_fds[1];
 
+            // Register initial config watch synchronously BEFORE spawning the worker thread
+            // so events emitted immediately after `start()` returns are never missed.
+            let mut config_parent_wd: Option<c_int> = None;
+            let config_watch = config_path.as_deref().and_then(split_parent_and_name).map(
+                |(dir, file_name)| {
+                    let wd = add_dir_watch(inotify_fd, &dir);
+                    if wd.is_none() {
+                        if let Some(grandparent) = dir.parent() {
+                            config_parent_wd = add_dir_watch(inotify_fd, grandparent);
+                        }
+                    }
+                    TargetWatch { dir, file_name, wd }
+                },
+            );
+
             let state = Arc::new(Mutex::new(WatchState {
+                config_watch,
+                config_parent_wd,
                 sv_path: None,
-                sv_dirty: false,
+                sv_watch: None,
                 shutdown: false,
             }));
             let worker_state = Arc::clone(&state);
@@ -118,29 +139,53 @@ mod imp {
             let handle = thread::Builder::new()
                 .name("svela-inotify".into())
                 .spawn(move || {
-                    run_watch_loop(inotify_fd, wake_rx, config_path, worker_state, on_event);
+                    run_watch_loop(inotify_fd, wake_rx, worker_state, on_event);
                     unsafe {
-                        close(inotify_fd);
                         close(wake_rx);
                     }
+                })
+                .inspect_err(|_| unsafe {
+                    close(inotify_fd);
+                    close(wake_rx);
+                    close(wake_tx);
                 })?;
 
             Ok(Self {
-                state,
+                inotify_fd,
                 wake_tx,
+                state,
                 handle: Some(handle),
             })
         }
 
         pub fn set_sv_watch(&self, path: Option<PathBuf>) {
-            if let Ok(mut guard) = self.state.lock() {
-                if guard.sv_path == path {
-                    return;
-                }
-                guard.sv_path = path;
-                guard.sv_dirty = true;
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            if guard.sv_path == path {
+                return;
             }
-            self.signal_wake();
+            guard.sv_path = path.clone();
+
+            // Register/remove kernel inotify watch synchronously under the lock so
+            // subsequent file writes are captured immediately with zero startup race.
+            let keep_cfg_wd = guard
+                .config_watch
+                .as_ref()
+                .and_then(|c| c.wd)
+                .or(guard.config_parent_wd);
+            let old_sv_wd = guard.sv_watch.as_ref().and_then(|s| s.wd);
+            guard.sv_watch = path
+                .as_deref()
+                .and_then(split_parent_and_name)
+                .map(|(dir, file_name)| {
+                    let wd = add_dir_watch(self.inotify_fd, &dir);
+                    TargetWatch { dir, file_name, wd }
+                });
+            let new_sv_wd = guard.sv_watch.as_ref().and_then(|s| s.wd);
+            if old_sv_wd != new_sv_wd {
+                remove_watch_if_unshared(self.inotify_fd, old_sv_wd, keep_cfg_wd);
+            }
         }
 
         fn signal_wake(&self) {
@@ -159,6 +204,7 @@ mod imp {
                 let _ = handle.join();
             }
             unsafe {
+                close(self.inotify_fd);
                 close(self.wake_tx);
             }
         }
@@ -205,12 +251,7 @@ mod imp {
         }
     }
 
-    fn drain_inotify_events(
-        inotify_fd: c_int,
-        config_watch: &mut Option<TargetWatch>,
-        config_parent_wd: &mut Option<c_int>,
-        sv_watch: &mut Option<TargetWatch>,
-    ) -> (bool, bool) {
+    fn drain_inotify_events(inotify_fd: c_int, state: &mut WatchState) -> (bool, bool) {
         let mut config_hit = false;
         let mut sv_hit = false;
         let mut buf = [0u8; 8192];
@@ -229,6 +270,12 @@ mod imp {
                 };
                 let name_start = offset + hdr_size;
                 let name_end = (name_start + hdr.len as usize).min(len);
+                offset = name_end;
+
+                if (hdr.mask & IN_IGNORED) != 0 {
+                    continue;
+                }
+
                 let name_bytes = &buf[name_start..name_end];
                 let nul_pos = name_bytes
                     .iter()
@@ -237,22 +284,24 @@ mod imp {
                 let event_name = OsStr::from_bytes(&name_bytes[..nul_pos]);
 
                 // If the config directory itself did not exist at startup, re-arm once created
-                if let (Some(parent_wd), Some(cfg)) = (*config_parent_wd, config_watch.as_mut()) {
+                if let (Some(parent_wd), Some(cfg)) =
+                    (state.config_parent_wd, state.config_watch.as_mut())
+                {
                     if hdr.wd == parent_wd && cfg.wd.is_none() {
                         if let Some(new_wd) = add_dir_watch(inotify_fd, &cfg.dir) {
                             cfg.wd = Some(new_wd);
                             remove_watch_if_unshared(
                                 inotify_fd,
                                 Some(parent_wd),
-                                sv_watch.as_ref().and_then(|s| s.wd),
+                                state.sv_watch.as_ref().and_then(|s| s.wd),
                             );
-                            *config_parent_wd = None;
+                            state.config_parent_wd = None;
                             config_hit = true;
                         }
                     }
                 }
 
-                if let Some(cfg) = config_watch.as_mut() {
+                if let Some(cfg) = state.config_watch.as_mut() {
                     if cfg.wd == Some(hdr.wd) {
                         if (hdr.mask & (IN_DELETE_SELF | IN_MOVE_SELF)) != 0 {
                             cfg.wd = add_dir_watch(inotify_fd, &cfg.dir);
@@ -263,7 +312,7 @@ mod imp {
                     }
                 }
 
-                if let Some(sv) = sv_watch.as_mut() {
+                if let Some(sv) = state.sv_watch.as_mut() {
                     if sv.wd == Some(hdr.wd) {
                         if (hdr.mask & (IN_DELETE_SELF | IN_MOVE_SELF)) != 0 {
                             sv.wd = add_dir_watch(inotify_fd, &sv.dir);
@@ -273,8 +322,6 @@ mod imp {
                         }
                     }
                 }
-
-                offset = name_end;
             }
         }
         (config_hit, sv_hit)
@@ -283,63 +330,18 @@ mod imp {
     fn run_watch_loop<F>(
         inotify_fd: c_int,
         wake_rx: c_int,
-        config_path: Option<PathBuf>,
         state: Arc<Mutex<WatchState>>,
         on_event: F,
     ) where
         F: Fn(WatchEvent) + Send + 'static,
     {
-        let mut config_parent_wd: Option<c_int> = None;
-        let mut config_watch = config_path.as_deref().and_then(split_parent_and_name).map(
-            |(dir, file_name)| {
-                let wd = add_dir_watch(inotify_fd, &dir);
-                if wd.is_none() {
-                    if let Some(grandparent) = dir.parent() {
-                        config_parent_wd = add_dir_watch(inotify_fd, grandparent);
-                    }
-                }
-                TargetWatch { dir, file_name, wd }
-            },
-        );
-        let mut sv_watch: Option<TargetWatch> = None;
-
         let mut pending_config = false;
         let mut pending_sv = false;
 
         loop {
-            // Apply any pending sv_watch target updates or shutdown request
-            let (shutdown, next_sv) = {
-                let Ok(mut guard) = state.lock() else {
-                    break;
-                };
-                let next_sv = if guard.sv_dirty {
-                    guard.sv_dirty = false;
-                    Some(guard.sv_path.clone())
-                } else {
-                    None
-                };
-                (guard.shutdown, next_sv)
-            };
+            let shutdown = state.lock().map(|g| g.shutdown).unwrap_or(true);
             if shutdown {
                 break;
-            }
-            if let Some(sv_opt) = next_sv {
-                let keep_cfg_wd = config_watch
-                    .as_ref()
-                    .and_then(|c| c.wd)
-                    .or(config_parent_wd);
-                let old_sv_wd = sv_watch.as_ref().and_then(|s| s.wd);
-                sv_watch = sv_opt
-                    .as_deref()
-                    .and_then(split_parent_and_name)
-                    .map(|(dir, file_name)| {
-                        let wd = add_dir_watch(inotify_fd, &dir);
-                        TargetWatch { dir, file_name, wd }
-                    });
-                let new_sv_wd = sv_watch.as_ref().and_then(|s| s.wd);
-                if old_sv_wd != new_sv_wd {
-                    remove_watch_if_unshared(inotify_fd, old_sv_wd, keep_cfg_wd);
-                }
             }
 
             let timeout = if pending_config || pending_sv {
@@ -385,14 +387,11 @@ mod imp {
                 drain_fd(wake_rx);
             }
             if (fds[0].revents & POLLIN) != 0 {
-                let (cfg_hit, sv_hit) = drain_inotify_events(
-                    inotify_fd,
-                    &mut config_watch,
-                    &mut config_parent_wd,
-                    &mut sv_watch,
-                );
-                pending_config |= cfg_hit;
-                pending_sv |= sv_hit;
+                if let Ok(mut guard) = state.lock() {
+                    let (cfg_hit, sv_hit) = drain_inotify_events(inotify_fd, &mut guard);
+                    pending_config |= cfg_hit;
+                    pending_sv |= sv_hit;
+                }
             }
         }
     }
@@ -472,7 +471,6 @@ mod watcher_tests {
 
         // 2. Enable sv watch on a file in the SAME directory as config.toml
         watcher.set_sv_watch(Some(log_path.clone()));
-        std::thread::sleep(Duration::from_millis(30));
         fs::write(&log_path, "line 1\nline 2\n").unwrap();
         let ev = rx
             .recv_timeout(Duration::from_secs(2))
@@ -481,7 +479,6 @@ mod watcher_tests {
 
         // 3. Clearing sv watch must NOT remove the shared config.toml directory watch
         watcher.set_sv_watch(None);
-        std::thread::sleep(Duration::from_millis(30));
         fs::write(&cfg_path, "opacity = 0.95\n").unwrap();
         let ev = rx
             .recv_timeout(Duration::from_secs(2))
