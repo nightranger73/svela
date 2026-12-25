@@ -3,6 +3,8 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use winit::event::KeyEvent;
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SvelaConfig {
@@ -16,6 +18,8 @@ pub struct SvelaConfig {
     pub sv_panel: SvPanelConfig,
     #[serde(default)]
     pub kitty: KittyConfig,
+    #[serde(default)]
+    pub keybindings: KeybindingsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +73,255 @@ pub struct KittyConfig {
     pub direct_transmission: bool,
     pub max_inline_height_px: u32,
     pub chunk_size: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeybindingsConfig {
+    pub copy: String,
+    pub paste: String,
+    pub search: String,
+    pub command_output: String,
+    pub quick_hints: String,
+    pub dir_tree: String,
+    pub clipboard_history: String,
+    pub toggle_titlebar: String,
+    pub prompt_prev: String,
+    pub prompt_next: String,
+    pub zoom_in: String,
+    pub zoom_out: String,
+    pub zoom_reset: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingKey {
+    Char(char),
+    PlusEqual,
+    Minus,
+    Zero,
+    Named(NamedKey),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedKeyBinding {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub super_key: bool,
+    pub key: BindingKey,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledKeybindings {
+    pub copy: Option<ParsedKeyBinding>,
+    pub paste: Option<ParsedKeyBinding>,
+    pub search: Option<ParsedKeyBinding>,
+    pub command_output: Option<ParsedKeyBinding>,
+    pub quick_hints: Option<ParsedKeyBinding>,
+    pub dir_tree: Option<ParsedKeyBinding>,
+    pub clipboard_history: Option<ParsedKeyBinding>,
+    pub toggle_titlebar: Option<ParsedKeyBinding>,
+    pub prompt_prev: Option<ParsedKeyBinding>,
+    pub prompt_next: Option<ParsedKeyBinding>,
+    pub zoom_in: Option<ParsedKeyBinding>,
+    pub zoom_out: Option<ParsedKeyBinding>,
+    pub zoom_reset: Option<ParsedKeyBinding>,
+}
+
+impl KeybindingsConfig {
+    pub fn compile(&self) -> CompiledKeybindings {
+        CompiledKeybindings {
+            copy: parse_keybinding(&self.copy),
+            paste: parse_keybinding(&self.paste),
+            search: parse_keybinding(&self.search),
+            command_output: parse_keybinding(&self.command_output),
+            quick_hints: parse_keybinding(&self.quick_hints),
+            dir_tree: parse_keybinding(&self.dir_tree),
+            clipboard_history: parse_keybinding(&self.clipboard_history),
+            toggle_titlebar: parse_keybinding(&self.toggle_titlebar),
+            prompt_prev: parse_keybinding(&self.prompt_prev),
+            prompt_next: parse_keybinding(&self.prompt_next),
+            zoom_in: parse_keybinding(&self.zoom_in),
+            zoom_out: parse_keybinding(&self.zoom_out),
+            zoom_reset: parse_keybinding(&self.zoom_reset),
+        }
+    }
+}
+
+pub fn parse_keybinding(spec: &str) -> Option<ParsedKeyBinding> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+
+    // Handle trailing "+" key (e.g. "Ctrl++" or "Ctrl+Shift++")
+    let (prefix, explicit_plus) = if let Some(before) = trimmed.strip_suffix("++") {
+        (before, true)
+    } else if trimmed == "+" {
+        ("", true)
+    } else {
+        (trimmed, false)
+    };
+
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut super_key = false;
+    let mut key: Option<BindingKey> = if explicit_plus {
+        Some(BindingKey::PlusEqual)
+    } else {
+        None
+    };
+
+    for raw_part in prefix.split('+').filter(|p| !p.is_empty()) {
+        let part = raw_part.trim();
+        let lower = part.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "opt" | "option" => alt = true,
+            "super" | "win" | "meta" | "cmd" | "logo" => super_key = true,
+            "plus" | "=" | "equal" => key = Some(BindingKey::PlusEqual),
+            "minus" | "-" => key = Some(BindingKey::Minus),
+            "0" | "digit0" => key = Some(BindingKey::Zero),
+            "up" | "arrowup" => key = Some(BindingKey::Named(NamedKey::ArrowUp)),
+            "down" | "arrowdown" => key = Some(BindingKey::Named(NamedKey::ArrowDown)),
+            "left" | "arrowleft" => key = Some(BindingKey::Named(NamedKey::ArrowLeft)),
+            "right" | "arrowright" => key = Some(BindingKey::Named(NamedKey::ArrowRight)),
+            "enter" | "return" => key = Some(BindingKey::Named(NamedKey::Enter)),
+            "esc" | "escape" => key = Some(BindingKey::Named(NamedKey::Escape)),
+            "space" => key = Some(BindingKey::Named(NamedKey::Space)),
+            "tab" => key = Some(BindingKey::Named(NamedKey::Tab)),
+            "backspace" => key = Some(BindingKey::Named(NamedKey::Backspace)),
+            "delete" | "del" => key = Some(BindingKey::Named(NamedKey::Delete)),
+            "insert" | "ins" => key = Some(BindingKey::Named(NamedKey::Insert)),
+            "home" => key = Some(BindingKey::Named(NamedKey::Home)),
+            "end" => key = Some(BindingKey::Named(NamedKey::End)),
+            "pageup" | "pgup" => key = Some(BindingKey::Named(NamedKey::PageUp)),
+            "pagedown" | "pgdn" => key = Some(BindingKey::Named(NamedKey::PageDown)),
+            "f1" => key = Some(BindingKey::Named(NamedKey::F1)),
+            "f2" => key = Some(BindingKey::Named(NamedKey::F2)),
+            "f3" => key = Some(BindingKey::Named(NamedKey::F3)),
+            "f4" => key = Some(BindingKey::Named(NamedKey::F4)),
+            "f5" => key = Some(BindingKey::Named(NamedKey::F5)),
+            "f6" => key = Some(BindingKey::Named(NamedKey::F6)),
+            "f7" => key = Some(BindingKey::Named(NamedKey::F7)),
+            "f8" => key = Some(BindingKey::Named(NamedKey::F8)),
+            "f9" => key = Some(BindingKey::Named(NamedKey::F9)),
+            "f10" => key = Some(BindingKey::Named(NamedKey::F10)),
+            "f11" => key = Some(BindingKey::Named(NamedKey::F11)),
+            "f12" => key = Some(BindingKey::Named(NamedKey::F12)),
+            _ => {
+                let mut chars = part.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    key = Some(BindingKey::Char(ch.to_ascii_lowercase()));
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+
+    Some(ParsedKeyBinding {
+        ctrl,
+        shift,
+        alt,
+        super_key,
+        key: key?,
+    })
+}
+
+impl ParsedKeyBinding {
+    pub fn matches(&self, mods: ModifiersState, event: &KeyEvent) -> bool {
+        if mods.control_key() != self.ctrl
+            || mods.alt_key() != self.alt
+            || mods.super_key() != self.super_key
+        {
+            return false;
+        }
+        match self.key {
+            BindingKey::PlusEqual => {
+                // Allow Ctrl+= and Ctrl+Shift+= (Ctrl++) when Shift isn't strictly required
+                if self.shift && !mods.shift_key() {
+                    return false;
+                }
+                matches!(&event.logical_key, Key::Character(c) if c == "+" || c == "=")
+                    || event.physical_key == PhysicalKey::Code(KeyCode::Equal)
+                    || event.physical_key == PhysicalKey::Code(KeyCode::NumpadAdd)
+            }
+            BindingKey::Minus => {
+                if mods.shift_key() != self.shift {
+                    return false;
+                }
+                matches!(&event.logical_key, Key::Character(c) if c == "-")
+                    || event.physical_key == PhysicalKey::Code(KeyCode::Minus)
+                    || event.physical_key == PhysicalKey::Code(KeyCode::NumpadSubtract)
+            }
+            BindingKey::Zero => {
+                if mods.shift_key() != self.shift {
+                    return false;
+                }
+                matches!(&event.logical_key, Key::Character(c) if c == "0")
+                    || event.physical_key == PhysicalKey::Code(KeyCode::Digit0)
+                    || event.physical_key == PhysicalKey::Code(KeyCode::Numpad0)
+            }
+            BindingKey::Named(named) => {
+                mods.shift_key() == self.shift && event.logical_key == Key::Named(named)
+            }
+            BindingKey::Char(target) => {
+                if mods.shift_key() != self.shift {
+                    return false;
+                }
+                let logical_match = matches!(
+                    &event.logical_key,
+                    Key::Character(c) if c.chars().next().map(|ch| ch.to_ascii_lowercase()) == Some(target)
+                );
+                logical_match || ascii_char_to_keycode(target) == Some(event.physical_key)
+            }
+        }
+    }
+}
+
+fn ascii_char_to_keycode(ch: char) -> Option<PhysicalKey> {
+    let code = match ch {
+        'a' => KeyCode::KeyA,
+        'b' => KeyCode::KeyB,
+        'c' => KeyCode::KeyC,
+        'd' => KeyCode::KeyD,
+        'e' => KeyCode::KeyE,
+        'f' => KeyCode::KeyF,
+        'g' => KeyCode::KeyG,
+        'h' => KeyCode::KeyH,
+        'i' => KeyCode::KeyI,
+        'j' => KeyCode::KeyJ,
+        'k' => KeyCode::KeyK,
+        'l' => KeyCode::KeyL,
+        'm' => KeyCode::KeyM,
+        'n' => KeyCode::KeyN,
+        'o' => KeyCode::KeyO,
+        'p' => KeyCode::KeyP,
+        'q' => KeyCode::KeyQ,
+        'r' => KeyCode::KeyR,
+        's' => KeyCode::KeyS,
+        't' => KeyCode::KeyT,
+        'u' => KeyCode::KeyU,
+        'v' => KeyCode::KeyV,
+        'w' => KeyCode::KeyW,
+        'x' => KeyCode::KeyX,
+        'y' => KeyCode::KeyY,
+        'z' => KeyCode::KeyZ,
+        '1' => KeyCode::Digit1,
+        '2' => KeyCode::Digit2,
+        '3' => KeyCode::Digit3,
+        '4' => KeyCode::Digit4,
+        '5' => KeyCode::Digit5,
+        '6' => KeyCode::Digit6,
+        '7' => KeyCode::Digit7,
+        '8' => KeyCode::Digit8,
+        '9' => KeyCode::Digit9,
+        _ => return None,
+    };
+    Some(PhysicalKey::Code(code))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,6 +475,26 @@ impl Default for KittyConfig {
     }
 }
 
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        Self {
+            copy: "Ctrl+Shift+C".into(),
+            paste: "Ctrl+Shift+V".into(),
+            search: "Ctrl+Shift+F".into(),
+            command_output: "Ctrl+Shift+O".into(),
+            quick_hints: "Ctrl+Shift+H".into(),
+            dir_tree: "Ctrl+Super+D".into(),
+            clipboard_history: "Ctrl+Super+V".into(),
+            toggle_titlebar: "Alt+T".into(),
+            prompt_prev: "Ctrl+Shift+Up".into(),
+            prompt_next: "Ctrl+Shift+Down".into(),
+            zoom_in: "Ctrl+=".into(),
+            zoom_out: "Ctrl+-".into(),
+            zoom_reset: "Ctrl+0".into(),
+        }
+    }
+}
+
 const DEFAULT_CONFIG_TOML: &str = include_str!("../config/svela.toml");
 
 impl SvelaConfig {
@@ -296,5 +569,22 @@ size = 15.0
         assert_eq!(parsed.font.family, "JetBrains Mono");
         assert!(parsed.kitty.direct_transmission);
         assert_eq!(parsed.kitty.chunk_size, 4096);
+        assert_eq!(parsed.keybindings.quick_hints, "Ctrl+Shift+H");
+    }
+
+    #[test]
+    fn parses_custom_and_disabled_keybindings() {
+        let kb = parse_keybinding("Ctrl+Super+D").unwrap();
+        assert!(kb.ctrl && kb.super_key && !kb.alt && !kb.shift);
+        assert_eq!(kb.key, BindingKey::Char('d'));
+
+        let plus = parse_keybinding("Ctrl++").unwrap();
+        assert!(plus.ctrl && plus.key == BindingKey::PlusEqual);
+
+        let up = parse_keybinding("Ctrl+Shift+Up").unwrap();
+        assert!(up.ctrl && up.shift && up.key == BindingKey::Named(NamedKey::ArrowUp));
+
+        assert!(parse_keybinding("none").is_none());
+        assert!(parse_keybinding("").is_none());
     }
 }
