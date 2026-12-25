@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use sv_panel::{load_preview_payload, PreviewCommand, PreviewPayload, SidePreviewPanel};
+use sv_panel::{error_payload, load_preview_payload, PreviewCommand, PreviewPayload, SidePreviewPanel};
 use term::{ClickedTarget, TerminalGrid};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -145,19 +145,21 @@ impl SvelaApp {
         let request_id = self.sv_load_seq;
         let cache_id = self.sv_panel.alloc_cache_id();
         let proxy = self.proxy.clone();
-        std::thread::spawn(move || match load_preview_payload(&path, line, cache_id) {
-            Ok(payload) => {
-                let _ = proxy.send_event(AppEvent::SvLoaded {
-                    request_id,
-                    path,
-                    line,
-                    watch,
-                    payload,
-                });
-            }
-            Err(err) => {
-                eprintln!("sv preview error: {err}");
-            }
+        std::thread::spawn(move || {
+            let payload = match load_preview_payload(&path, line, cache_id) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    eprintln!("sv preview error: {err}");
+                    error_payload(&path, &err.to_string())
+                }
+            };
+            let _ = proxy.send_event(AppEvent::SvLoaded {
+                request_id,
+                path,
+                line,
+                watch,
+                payload,
+            });
         });
     }
 
