@@ -3,7 +3,7 @@ use crate::config::{SvelaConfig, ThemePalette};
 use crate::dir_tree::DirTreePanel;
 use crate::kitty::KittyDirectStore;
 use crate::sv_panel::{PreviewPayload, SidePreviewPanel, SV_CACHE_ID_BASE};
-use crate::term::{CursorShape, TerminalGrid};
+use crate::term::{CursorShape, ScreenHint, TerminalGrid, UnderlineStyle};
 use anyhow::Result;
 use fontdue::{Font, FontSettings, Metrics};
 use image::imageops::FilterType;
@@ -19,6 +19,19 @@ pub struct SearchOverlayState<'a> {
     pub query: &'a str,
     pub matches: &'a [(usize, usize, usize)],
     pub active_idx: usize,
+}
+
+pub struct HintsOverlayState<'a> {
+    pub hints: &'a [ScreenHint],
+    pub input: &'a str,
+    pub copy_mode: bool,
+}
+
+struct CachedGlyph {
+    metrics: Metrics,
+    bitmap: Vec<u8>,
+    faux_bold: bool,
+    faux_italic: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,9 +91,12 @@ pub struct Renderer {
     fb_pixels: Vec<u8>,
     tex_format: wgpu::TextureFormat,
     fonts: Vec<Font>,
+    bold_font: Option<Font>,
+    italic_font: Option<Font>,
+    bold_italic_font: Option<Font>,
     loaded_font_paths: HashSet<String>,
     probed_fallback_chars: HashSet<char>,
-    glyph_cache: HashMap<(char, u32, bool), (Metrics, Vec<u8>)>,
+    glyph_cache: HashMap<(char, u32, u8), CachedGlyph>,
     scaled_image_cache: HashMap<(u64, usize, usize), Vec<u8>>,
     md_cache_key: Option<(u64, usize, u32, bool)>,
     md_cache_rows: Vec<MdVisualRow>,
@@ -227,7 +243,9 @@ impl Renderer {
             create_fb_resources(&device, &bind_group_layout, &sampler, width, height, tex_format);
 
         let font_px = cfg.font.size.clamp(8.0, 36.0) * scale_factor * 1.15;
-        let (fonts, loaded_font_paths) = load_system_fonts(&cfg.font.family);
+        let (fonts, loaded_font_paths, primary_path) = load_system_fonts(&cfg.font.family);
+        let (bold_font, italic_font, bold_italic_font) =
+            load_styled_primary_fonts(&cfg.font.family, primary_path.as_deref());
         let (cell_w, cell_h, baseline) = if let Some(f) = fonts.first() {
             let (m, _) = f.rasterize('0', font_px);
             let cw = (m.advance_width.round() as usize).max(6);
@@ -252,6 +270,9 @@ impl Renderer {
             fb_pixels: vec![0u8; (width * height * 4) as usize],
             tex_format,
             fonts,
+            bold_font,
+            italic_font,
+            bold_italic_font,
             loaded_font_paths,
             probed_fallback_chars: HashSet::new(),
             glyph_cache: HashMap::new(),
@@ -298,9 +319,14 @@ impl Renderer {
     }
 
     pub fn set_font_family(&mut self, family: &str, font_pt: f32, line_height: f32) {
-        let (fonts, loaded_paths) = load_system_fonts(family);
+        let (fonts, loaded_paths, primary_path) = load_system_fonts(family);
         if !fonts.is_empty() {
+            let (bold_font, italic_font, bold_italic_font) =
+                load_styled_primary_fonts(family, primary_path.as_deref());
             self.fonts = fonts;
+            self.bold_font = bold_font;
+            self.italic_font = italic_font;
+            self.bold_italic_font = bold_italic_font;
             self.loaded_font_paths = loaded_paths;
             self.probed_fallback_chars.clear();
             self.set_font_size(font_pt, line_height);
@@ -508,6 +534,7 @@ impl Renderer {
         selection: Option<TextSelection>,
         clipboard: &ClipboardManager,
         search: Option<SearchOverlayState<'_>>,
+        hints: Option<HintsOverlayState<'_>>,
     ) {
         let w = self.surface_config.width as usize;
         let h = self.surface_config.height as usize;
@@ -622,9 +649,20 @@ impl Renderer {
                 if cell.ch != ' ' && cell.ch != '\0' {
                     self.draw_cell_char(w, h, px, py, cell.ch, fg, cell.bold, cell.italic);
                 }
-                if cell.underline {
-                    let uy = (py + self.baseline + 2).min(py + self.cell_h.saturating_sub(1));
-                    fill_rect(&mut self.fb_pixels, w, h, px, uy, self.cell_w, 1, fg, 220);
+                if cell.underline != UnderlineStyle::None {
+                    let u_color = term.cell_underline_color(&cell).unwrap_or(fg);
+                    draw_underline(
+                        &mut self.fb_pixels,
+                        w,
+                        h,
+                        px,
+                        py,
+                        self.cell_w,
+                        self.cell_h,
+                        self.baseline,
+                        cell.underline,
+                        u_color,
+                    );
                 } else if cell.hyperlink_id.is_some() {
                     let uy = (py + self.baseline + 2).min(py + self.cell_h.saturating_sub(1));
                     fill_rect(&mut self.fb_pixels, w, h, px, uy, self.cell_w, 1, palette.accent, 120);
@@ -755,7 +793,12 @@ impl Renderer {
             self.draw_clipboard_overlay(w, h, &palette, clipboard, blur_radius);
         }
 
-        // 4d. Apply anti-aliased window rounded corners when configured and alpha-capable
+        // 4d. Render keyboard Quick Hints badges (Ctrl+Shift+H)
+        if let Some(hints_state) = hints {
+            self.draw_hints_overlay(w, h, pad, &palette, hints_state, blur_radius);
+        }
+
+        // 4e. Apply anti-aliased window rounded corners when configured and alpha-capable
         if cfg.window.border_radius > 0
             && self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied
         {
@@ -1319,6 +1362,104 @@ impl Renderer {
             &count_str,
             palette.accent,
             count_w,
+        );
+    }
+
+    fn draw_hints_overlay(
+        &mut self,
+        w: usize,
+        h: usize,
+        pad: usize,
+        palette: &ThemePalette,
+        hints_state: HintsOverlayState<'_>,
+        blur_radius: usize,
+    ) {
+        let mut active_count = 0usize;
+        for hint in hints_state.hints {
+            let matches_prefix = hint.label.starts_with(hints_state.input);
+            if matches_prefix {
+                active_count += 1;
+            }
+            let x0 = pad + hint.col_start * self.cell_w;
+            let y0 = pad + hint.vis_row * self.cell_h;
+            if x0 >= w || y0 >= h {
+                continue;
+            }
+            let span_cols = hint.col_end.saturating_sub(hint.col_start) + 1;
+            let span_w = (span_cols * self.cell_w).min(w.saturating_sub(x0));
+            if matches_prefix {
+                fill_rect(
+                    &mut self.fb_pixels,
+                    w,
+                    h,
+                    x0,
+                    y0,
+                    span_w,
+                    self.cell_h,
+                    palette.accent,
+                    48,
+                );
+                let uy = (y0 + self.cell_h.saturating_sub(1)).min(h.saturating_sub(1));
+                fill_rect(&mut self.fb_pixels, w, h, x0, uy, span_w, 1, palette.accent, 220);
+            }
+
+            let badge_chars = hint.label.chars().count().max(1);
+            let badge_w = (badge_chars * self.cell_w + 8).min(w.saturating_sub(x0));
+            let badge_h = self.cell_h;
+            let (badge_bg, badge_fg, badge_alpha) = if matches_prefix {
+                (palette.ansi[3], palette.panel_bg, 248)
+            } else {
+                (palette.border, palette.muted, 150)
+            };
+            fill_rect(&mut self.fb_pixels, w, h, x0, y0, badge_w, badge_h, badge_bg, badge_alpha);
+            let mut bx = x0 + 4;
+            for ch in hint.label.chars() {
+                if bx + self.cell_w > x0 + badge_w {
+                    break;
+                }
+                self.draw_cell_char(w, h, bx, y0, ch.to_ascii_uppercase(), badge_fg, true, false);
+                bx += self.cell_w;
+            }
+        }
+
+        // Bottom compact status bar for Quick Hints
+        let bar_h = (self.cell_h + 14).max(30);
+        let bar_w = 540usize.min(w.saturating_sub(24));
+        let bar_x = (w.saturating_sub(bar_w)) / 2;
+        let bar_y = h.saturating_sub(bar_h + 14);
+        if blur_radius > 0 && bar_w > 4 {
+            blur_region(&mut self.fb_pixels, w, h, bar_x, bar_y, bar_w, bar_h, blur_radius.min(12));
+        }
+        fill_rect(
+            &mut self.fb_pixels,
+            w,
+            h,
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            palette.panel_bg,
+            238,
+        );
+        fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y, bar_w, 2, palette.ansi[3], 240);
+        fill_rect(&mut self.fb_pixels, w, h, bar_x, bar_y + bar_h.saturating_sub(1), bar_w, 1, palette.border, 255);
+        let mode_label = if hints_state.copy_mode { "COPY" } else { "OPEN" };
+        let status = if hints_state.hints.is_empty() {
+            "Quick Hints: no URLs, file paths, or git SHAs visible  |  ESC".to_string()
+        } else {
+            format!(
+                "Hints [{mode_label}]: {}_  ({active_count})  |  Tab: toggle Copy  |  ESC",
+                hints_state.input.to_ascii_uppercase()
+            )
+        };
+        self.draw_text_line(
+            w,
+            h,
+            bar_x + 12,
+            bar_y + 7,
+            &status,
+            palette.fg,
+            bar_w.saturating_sub(24),
         );
     }
 
@@ -1993,19 +2134,46 @@ impl Renderer {
             return space_adv;
         }
 
-        let key = (ch, (style.px * 10.0).round() as u32, false);
+        let style_tag: u8 = u8::from(style.bold) << 1;
+        let key = (ch, (style.px * 10.0).round() as u32, style_tag);
         if !self.glyph_cache.contains_key(&key) {
             if self.glyph_cache.len() >= MAX_GLYPH_CACHE_ENTRIES {
                 self.glyph_cache.clear();
             }
-            if let Some(font_idx) = self.resolve_font_for_char(ch) {
-                let font = &self.fonts[font_idx];
-                let raster = font.rasterize(ch, style.px);
-                self.glyph_cache.insert(key, raster);
+            if style.bold {
+                if let Some(bf) = self.bold_font.as_ref().filter(|f| f.lookup_glyph_index(ch) != 0) {
+                    let (metrics, bitmap) = bf.rasterize(ch, style.px);
+                    self.glyph_cache.insert(
+                        key,
+                        CachedGlyph {
+                            metrics,
+                            bitmap,
+                            faux_bold: false,
+                            faux_italic: false,
+                        },
+                    );
+                }
+            }
+            if !self.glyph_cache.contains_key(&key) {
+                if let Some(font_idx) = self.resolve_font_for_char(ch) {
+                    let font = &self.fonts[font_idx];
+                    let (metrics, bitmap) = font.rasterize(ch, style.px);
+                    self.glyph_cache.insert(
+                        key,
+                        CachedGlyph {
+                            metrics,
+                            bitmap,
+                            faux_bold: style.bold,
+                            faux_italic: false,
+                        },
+                    );
+                }
             }
         }
 
-        if let Some((metrics, bitmap)) = self.glyph_cache.get(&key) {
+        if let Some(cached) = self.glyph_cache.get(&key) {
+            let metrics = &cached.metrics;
+            let bitmap = &cached.bitmap;
             let gx = cell_x as isize + metrics.xmin as isize;
             let gy = cell_y as isize + style.baseline as isize - metrics.height as isize - metrics.ymin as isize;
             for row in 0..metrics.height {
@@ -2022,7 +2190,7 @@ impl Renderer {
                     if dx >= 0 && dx < fb_w as isize {
                         blend_pixel(&mut self.fb_pixels, fb_w, dx as usize, dy as usize, style.color, cov);
                     }
-                    if style.bold {
+                    if cached.faux_bold {
                         let dx2 = dx + 1;
                         if dx2 >= 0 && dx2 < fb_w as isize {
                             let bold_cov = ((cov as u16) * 3 / 4) as u8;
@@ -2139,12 +2307,56 @@ impl Renderer {
             return;
         }
 
-        let key = (ch, (self.font_px * 10.0).round() as u32, true);
+        let style_tag: u8 = 4 | (u8::from(bold) << 1) | u8::from(italic);
+        let key = (ch, (self.font_px * 10.0).round() as u32, style_tag);
         if !self.glyph_cache.contains_key(&key) {
             if self.glyph_cache.len() >= MAX_GLYPH_CACHE_ENTRIES {
                 self.glyph_cache.clear();
             }
-            if let Some(font_idx) = self.resolve_font_for_char(ch) {
+            // Prefer real Bold / Italic / Bold-Italic primary font faces when available
+            let styled_hit = match (bold, italic) {
+                (true, true) => self
+                    .bold_italic_font
+                    .as_ref()
+                    .filter(|f| f.lookup_glyph_index(ch) != 0)
+                    .map(|f| (f, false, false))
+                    .or_else(|| {
+                        self.bold_font
+                            .as_ref()
+                            .filter(|f| f.lookup_glyph_index(ch) != 0)
+                            .map(|f| (f, false, true))
+                    })
+                    .or_else(|| {
+                        self.italic_font
+                            .as_ref()
+                            .filter(|f| f.lookup_glyph_index(ch) != 0)
+                            .map(|f| (f, true, false))
+                    }),
+                (true, false) => self
+                    .bold_font
+                    .as_ref()
+                    .filter(|f| f.lookup_glyph_index(ch) != 0)
+                    .map(|f| (f, false, false)),
+                (false, true) => self
+                    .italic_font
+                    .as_ref()
+                    .filter(|f| f.lookup_glyph_index(ch) != 0)
+                    .map(|f| (f, false, false)),
+                (false, false) => None,
+            };
+
+            if let Some((font, faux_bold, faux_italic)) = styled_hit {
+                let (metrics, bitmap) = font.rasterize(ch, self.font_px);
+                self.glyph_cache.insert(
+                    key,
+                    CachedGlyph {
+                        metrics,
+                        bitmap,
+                        faux_bold,
+                        faux_italic,
+                    },
+                );
+            } else if let Some(font_idx) = self.resolve_font_for_char(ch) {
                 let font = &self.fonts[font_idx];
                 let mut px = self.font_px;
                 if font_idx > 0 {
@@ -2154,12 +2366,22 @@ impl Renderer {
                         px *= scale;
                     }
                 }
-                let raster = font.rasterize(ch, px);
-                self.glyph_cache.insert(key, raster);
+                let (metrics, bitmap) = font.rasterize(ch, px);
+                self.glyph_cache.insert(
+                    key,
+                    CachedGlyph {
+                        metrics,
+                        bitmap,
+                        faux_bold: bold,
+                        faux_italic: italic,
+                    },
+                );
             }
         }
 
-        if let Some((metrics, bitmap)) = self.glyph_cache.get(&key) {
+        if let Some(cached) = self.glyph_cache.get(&key) {
+            let metrics = &cached.metrics;
+            let bitmap = &cached.bitmap;
             let gx = cell_x as isize + metrics.xmin as isize;
             let gy = cell_y as isize + self.baseline as isize - metrics.height as isize - metrics.ymin as isize;
             for row in 0..metrics.height {
@@ -2167,7 +2389,7 @@ impl Renderer {
                 if dy < 0 || dy >= fb_h as isize {
                     continue;
                 }
-                let shear = if italic {
+                let shear = if cached.faux_italic {
                     ((metrics.height.saturating_sub(row)) as isize) / 5
                 } else {
                     0
@@ -2181,7 +2403,7 @@ impl Renderer {
                     if dx >= 0 && dx < fb_w as isize {
                         blend_pixel(&mut self.fb_pixels, fb_w, dx as usize, dy as usize, color, cov);
                     }
-                    if bold {
+                    if cached.faux_bold {
                         let dx2 = dx + 1;
                         if dx2 >= 0 && dx2 < fb_w as isize {
                             let bold_cov = ((cov as u16) * 3 / 4) as u8;
@@ -2194,6 +2416,65 @@ impl Renderer {
         }
 
         draw_fallback_glyph(&mut self.fb_pixels, fb_w, fb_h, cell_x + 1, cell_y + 4, ch, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_underline(
+    fb: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    px: usize,
+    py: usize,
+    cell_w: usize,
+    cell_h: usize,
+    baseline: usize,
+    style: UnderlineStyle,
+    color: [u8; 3],
+) {
+    let max_y = (py + cell_h.saturating_sub(1)).min(fb_h.saturating_sub(1));
+    let base_y = (py + baseline + 2).min(max_y);
+    match style {
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => {
+            fill_rect(fb, fb_w, fb_h, px, base_y, cell_w, 1, color, 225);
+        }
+        UnderlineStyle::Double => {
+            let y1 = (py + baseline + 1).min(max_y);
+            let y2 = (y1 + 2).min(max_y);
+            fill_rect(fb, fb_w, fb_h, px, y1, cell_w, 1, color, 225);
+            if y2 != y1 {
+                fill_rect(fb, fb_w, fb_h, px, y2, cell_w, 1, color, 225);
+            }
+        }
+        UnderlineStyle::Curly => {
+            let wave_top = base_y.saturating_sub(1);
+            let x_end = (px + cell_w).min(fb_w);
+            for xx in px..x_end {
+                let phase = xx % 4;
+                let dy = match phase {
+                    0 => 0,
+                    1 | 3 => 1,
+                    _ => 2,
+                };
+                let yy = (wave_top + dy).min(max_y);
+                blend_pixel(fb, fb_w, xx, yy, color, 235);
+            }
+        }
+        UnderlineStyle::Dotted => {
+            let x_end = (px + cell_w).min(fb_w);
+            for xx in (px..x_end).step_by(2) {
+                blend_pixel(fb, fb_w, xx, base_y, color, 225);
+            }
+        }
+        UnderlineStyle::Dashed => {
+            let x_end = (px + cell_w).min(fb_w);
+            for xx in px..x_end {
+                if (xx - px) % 5 < 3 {
+                    blend_pixel(fb, fb_w, xx, base_y, color, 225);
+                }
+            }
+        }
     }
 }
 
@@ -2479,17 +2760,68 @@ fn try_load_font_path(
     true
 }
 
-fn load_system_fonts(preferred_family: &str) -> (Vec<Font>, HashSet<String>) {
+fn load_styled_font_variant(
+    queries: &[String],
+    regular_path: Option<&str>,
+) -> Option<Font> {
+    for q in queries {
+        if let Ok(out) = Command::new("fc-match").args(["-f", "%{file}", q]).output() {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if path.is_empty() || regular_path == Some(path.as_str()) {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+                        if is_monospace(&font) {
+                            return Some(font);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_styled_primary_fonts(
+    preferred_family: &str,
+    regular_path: Option<&str>,
+) -> (Option<Font>, Option<Font>, Option<Font>) {
+    let bold_queries = [
+        format!("{preferred_family}:style=Bold:spacing=100"),
+        format!("{preferred_family}:weight=bold"),
+    ];
+    let italic_queries = [
+        format!("{preferred_family}:style=Italic:spacing=100"),
+        format!("{preferred_family}:style=Oblique:spacing=100"),
+        format!("{preferred_family}:slant=italic"),
+    ];
+    let bold_italic_queries = [
+        format!("{preferred_family}:style=Bold Italic:spacing=100"),
+        format!("{preferred_family}:style=Bold Oblique:spacing=100"),
+        format!("{preferred_family}:weight=bold:slant=italic"),
+    ];
+    (
+        load_styled_font_variant(&bold_queries, regular_path),
+        load_styled_font_variant(&italic_queries, regular_path),
+        load_styled_font_variant(&bold_italic_queries, regular_path),
+    )
+}
+
+fn load_system_fonts(preferred_family: &str) -> (Vec<Font>, HashSet<String>, Option<String>) {
     let mut fonts = Vec::new();
     let mut loaded = HashSet::new();
+    let mut primary_path = None;
 
     // 1. Primary monospace font (also accepts dual-width Nerd Fonts when i/W share advance width)
     let preferred_mono = format!("{preferred_family}:spacing=100");
     for query in [preferred_family, preferred_mono.as_str(), "monospace"] {
         if let Ok(out) = Command::new("fc-match").args(["-f", "%{file}", query]).output() {
             if out.status.success() {
-                let path = String::from_utf8_lossy(&out.stdout);
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if try_load_font_path(&path, true, &mut fonts, &mut loaded) {
+                    primary_path = Some(path);
                     break;
                 }
             }
@@ -2508,6 +2840,7 @@ fn load_system_fonts(preferred_family: &str) -> (Vec<Font>, HashSet<String>) {
         ];
         for path in candidates {
             if try_load_font_path(path, true, &mut fonts, &mut loaded) {
+                primary_path = Some(path.to_string());
                 break;
             }
         }
@@ -2549,7 +2882,7 @@ fn load_system_fonts(preferred_family: &str) -> (Vec<Font>, HashSet<String>) {
         }
     }
 
-    (fonts, loaded)
+    (fonts, loaded, primary_path)
 }
 
 #[inline]
