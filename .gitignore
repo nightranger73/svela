@@ -2,3 +2,8 @@
 **/*.rs.bk
 *.pdb
 .DS_Store
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/svela/
+packaging/arch/*.pkg.tar.*
+
