@@ -1,3 +1,4 @@
+use crate::config::KittyConfig;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
 use flate2::read::ZlibDecoder;
@@ -5,6 +6,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
+
+const MAX_KITTY_DIM: u32 = 8192;
+const MAX_KITTY_DECODED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_KITTY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STORED_IMAGES: usize = 64;
+const MAX_PLACEMENTS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct StoredImage {
@@ -12,7 +20,7 @@ pub struct StoredImage {
     pub generation: u64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -22,12 +30,13 @@ pub struct KittyPlacement {
     pub generation: u64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<Vec<u8>>,
     pub placed_col: usize,
     pub placed_row: isize,
     pub render_w_px: usize,
     pub render_h_px: usize,
     pub z_index: i32,
+    pub alt_screen: bool,
 }
 
 pub enum KittyActionOutcome {
@@ -71,15 +80,21 @@ pub struct KittyDirectStore {
 }
 
 impl KittyDirectStore {
-    pub fn scroll_up(&mut self, rows: usize) {
+    pub fn scroll_up(&mut self, rows: usize, alt_screen: bool) {
         let delta = rows as isize;
         for p in &mut self.placements {
-            p.placed_row -= delta;
+            if p.alt_screen == alt_screen {
+                p.placed_row -= delta;
+            }
         }
         self.placements.retain(|p| p.placed_row >= -5000);
     }
 
-    pub fn clear_placements(&mut self) {
+    pub fn clear_placements(&mut self, alt_screen: bool) {
+        self.placements.retain(|p| p.alt_screen != alt_screen);
+    }
+
+    pub fn clear_all_placements(&mut self) {
         self.placements.clear();
     }
 
@@ -98,8 +113,11 @@ impl KittyDirectStore {
         term_rows: usize,
         cell_w: usize,
         cell_h: usize,
-        max_inline_height_px: usize,
+        kitty_cfg: &KittyConfig,
+        alt_screen: bool,
     ) -> KittyApcResult {
+        let max_inline_height_px = kitty_cfg.max_inline_height_px as usize;
+        let max_b64_buf = ((MAX_KITTY_DECODED_BYTES / 3) * 4).saturating_add(kitty_cfg.chunk_size.max(4096));
         let mut more_chunks = false;
 
         if !self.in_chunked_transfer {
@@ -168,7 +186,7 @@ impl KittyDirectStore {
             self.in_chunked_transfer = false;
             match self.active_delete {
                 'a' | 'A' => {
-                    self.placements.clear();
+                    self.placements.retain(|p| p.alt_screen != alt_screen);
                     if self.active_delete == 'A' {
                         self.stored.clear();
                     }
@@ -177,7 +195,7 @@ impl KittyDirectStore {
                     let target_id = self.active_id;
                     let target_p = self.active_placement_id;
                     self.placements.retain(|p| {
-                        if p.image_id != target_id {
+                        if p.image_id != target_id || p.alt_screen != alt_screen {
                             return true;
                         }
                         if target_p != 0 {
@@ -191,11 +209,14 @@ impl KittyDirectStore {
                     }
                 }
                 'c' | 'C' => {
-                    self.placements
-                        .retain(|p| !(p.placed_col == cursor_col && p.placed_row == cursor_row as isize));
+                    self.placements.retain(|p| {
+                        !(p.alt_screen == alt_screen
+                            && p.placed_col == cursor_col
+                            && p.placed_row == cursor_row as isize)
+                    });
                 }
                 _ => {
-                    self.placements.clear();
+                    self.placements.retain(|p| p.alt_screen != alt_screen);
                 }
             }
             return KittyApcResult {
@@ -223,12 +244,36 @@ impl KittyDirectStore {
                 cell_w,
                 cell_h,
                 max_inline_height_px,
+                alt_screen,
             );
         }
 
+        // Respect config toggle for direct transmission (t=d)
+        if self.active_transmission == 'd' && !kitty_cfg.direct_transmission {
+            self.chunk_buffer.clear();
+            self.in_chunked_transfer = false;
+            return KittyApcResult {
+                reply: None,
+                action: KittyActionOutcome::None,
+            };
+        }
+
         // Accumulate base64 payload across multi-chunk transfers (m=1 -> m=0)
+        let reserve_hint = kitty_cfg.chunk_size.clamp(1024, 65_536);
+        if self.chunk_buffer.is_empty() && !payload.is_empty() {
+            self.chunk_buffer
+                .reserve(payload.len().min(reserve_hint));
+        }
         for ch in payload.chars() {
             if !ch.is_ascii_whitespace() {
+                if self.chunk_buffer.len() >= max_b64_buf {
+                    self.chunk_buffer.clear();
+                    self.in_chunked_transfer = false;
+                    return KittyApcResult {
+                        reply: None,
+                        action: KittyActionOutcome::None,
+                    };
+                }
                 self.chunk_buffer.push(ch);
             }
         }
@@ -261,7 +306,20 @@ impl KittyDirectStore {
                     };
                 };
                 let clean_path = path_str.trim_end_matches('\0').trim();
-                let Ok(mut file_bytes) = fs::read(Path::new(clean_path)) else {
+                let path_ref = Path::new(clean_path);
+                let Ok(meta) = fs::metadata(path_ref) else {
+                    return KittyApcResult {
+                        reply: None,
+                        action: KittyActionOutcome::None,
+                    };
+                };
+                if !meta.is_file() || meta.len() > MAX_KITTY_FILE_BYTES {
+                    return KittyApcResult {
+                        reply: None,
+                        action: KittyActionOutcome::None,
+                    };
+                }
+                let Ok(mut file_bytes) = fs::read(path_ref) else {
                     return KittyApcResult {
                         reply: None,
                         action: KittyActionOutcome::None,
@@ -292,11 +350,12 @@ impl KittyDirectStore {
             }
         };
 
-        // Optional zlib decompression (o=z)
+        // Optional zlib decompression (o=z) with strict size cap to prevent zip bombs
         let decoded = if self.active_compressed {
-            let mut decoder = ZlibDecoder::new(&raw_bytes[..]);
+            let mut decoder =
+                ZlibDecoder::new(&raw_bytes[..]).take((MAX_KITTY_DECODED_BYTES + 1) as u64);
             let mut out = Vec::new();
-            if decoder.read_to_end(&mut out).is_err() {
+            if decoder.read_to_end(&mut out).is_err() || out.len() > MAX_KITTY_DECODED_BYTES {
                 return KittyApcResult {
                     reply: None,
                     action: KittyActionOutcome::None,
@@ -319,10 +378,30 @@ impl KittyDirectStore {
             };
             let rgba_img = dyn_img.to_rgba8();
             let (w, h) = rgba_img.dimensions();
+            if w == 0 || h == 0 || w > MAX_KITTY_DIM || h > MAX_KITTY_DIM {
+                return KittyApcResult {
+                    reply: None,
+                    action: KittyActionOutcome::None,
+                };
+            }
             (w, h, rgba_img.into_raw())
         } else if self.active_format == 32 && self.active_width > 0 && self.active_height > 0 {
-            let expected = (self.active_width as usize) * (self.active_height as usize) * 4;
-            if decoded.len() < expected {
+            if self.active_width > MAX_KITTY_DIM || self.active_height > MAX_KITTY_DIM {
+                return KittyApcResult {
+                    reply: None,
+                    action: KittyActionOutcome::None,
+                };
+            }
+            let Some(expected) = (self.active_width as usize)
+                .checked_mul(self.active_height as usize)
+                .and_then(|px| px.checked_mul(4))
+            else {
+                return KittyApcResult {
+                    reply: None,
+                    action: KittyActionOutcome::None,
+                };
+            };
+            if expected > MAX_KITTY_DECODED_BYTES || decoded.len() < expected {
                 return KittyApcResult {
                     reply: None,
                     action: KittyActionOutcome::None,
@@ -330,15 +409,40 @@ impl KittyDirectStore {
             }
             (self.active_width, self.active_height, decoded[..expected].to_vec())
         } else if self.active_format == 24 && self.active_width > 0 && self.active_height > 0 {
-            let expected = (self.active_width as usize) * (self.active_height as usize) * 3;
-            if decoded.len() < expected {
+            if self.active_width > MAX_KITTY_DIM || self.active_height > MAX_KITTY_DIM {
                 return KittyApcResult {
                     reply: None,
                     action: KittyActionOutcome::None,
                 };
             }
-            let mut out = Vec::with_capacity((expected / 3) * 4);
-            for rgb in decoded[..expected].chunks_exact(3) {
+            let Some(pixel_count) =
+                (self.active_width as usize).checked_mul(self.active_height as usize)
+            else {
+                return KittyApcResult {
+                    reply: None,
+                    action: KittyActionOutcome::None,
+                };
+            };
+            let Some(expected) = pixel_count.checked_mul(3) else {
+                return KittyApcResult {
+                    reply: None,
+                    action: KittyActionOutcome::None,
+                };
+            };
+            let Some(rgba_len) = pixel_count.checked_mul(4) else {
+                return KittyApcResult {
+                    reply: None,
+                    action: KittyActionOutcome::None,
+                };
+            };
+            if rgba_len > MAX_KITTY_DECODED_BYTES || decoded.len() < expected {
+                return KittyApcResult {
+                    reply: None,
+                    action: KittyActionOutcome::None,
+                };
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for rgb in decoded[..expected].as_chunks::<3>().0 {
                 out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
             (self.active_width, self.active_height, out)
@@ -362,8 +466,18 @@ impl KittyDirectStore {
             generation: self.next_generation,
             width,
             height,
-            rgba,
+            rgba: Arc::new(rgba),
         };
+        if !self.stored.contains_key(&id) && self.stored.len() >= MAX_STORED_IMAGES {
+            if let Some(oldest_id) = self
+                .stored
+                .values()
+                .min_by_key(|img| img.generation)
+                .map(|img| img.id)
+            {
+                self.stored.remove(&oldest_id);
+            }
+        }
         self.stored.insert(id, stored_img.clone());
 
         // a=t transmits image data without placing it on screen
@@ -388,6 +502,7 @@ impl KittyDirectStore {
             cell_w,
             cell_h,
             max_inline_height_px,
+            alt_screen,
         )
     }
 
@@ -402,6 +517,7 @@ impl KittyDirectStore {
         cell_w: usize,
         cell_h: usize,
         max_inline_height_px: usize,
+        alt_screen: bool,
     ) -> KittyApcResult {
         let cell_w = cell_w.max(1);
         let cell_h = cell_h.max(1);
@@ -443,10 +559,12 @@ impl KittyDirectStore {
 
         if self.active_placement_id != 0 {
             self.placements.retain(|p| {
-                !(p.image_id == img.id && p.placement_id == self.active_placement_id)
+                !(p.alt_screen == alt_screen
+                    && p.image_id == img.id
+                    && p.placement_id == self.active_placement_id)
             });
         }
-        if self.placements.len() >= 32 {
+        if self.placements.len() >= MAX_PLACEMENTS {
             self.placements.remove(0);
         }
 
@@ -462,6 +580,7 @@ impl KittyDirectStore {
             render_w_px,
             render_h_px,
             z_index: self.active_z_index,
+            alt_screen,
         });
 
         let reply = if self.active_id != 0 && self.active_quiet == 0 {
@@ -498,6 +617,7 @@ mod tests {
     #[test]
     fn decodes_1x1_png_via_direct_transmission() {
         let mut store = KittyDirectStore::default();
+        let cfg = KittyConfig::default();
         let png_1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         let res = store.process_apc(
             "a=T,f=100,t=d,i=7,c=20,r=10,m=0",
@@ -508,7 +628,8 @@ mod tests {
             24,
             9,
             19,
-            260,
+            &cfg,
+            false,
         );
         assert!(res.reply.is_some());
         assert_eq!(store.placements.len(), 1);
@@ -516,8 +637,36 @@ mod tests {
     }
 
     #[test]
+    fn honors_direct_transmission_disabled_and_guards_oversized_dims() {
+        let mut store = KittyDirectStore::default();
+        let mut cfg = KittyConfig {
+            direct_transmission: false,
+            ..Default::default()
+        };
+        let png_1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let _ = store.process_apc("a=T,f=100,t=d", png_1x1, 0, 0, 80, 24, 9, 19, &cfg, false);
+        assert!(store.placements.is_empty());
+
+        cfg.direct_transmission = true;
+        let _ = store.process_apc(
+            "a=T,f=32,s=4294967295,v=4294967295,t=d",
+            "AAAA",
+            0,
+            0,
+            80,
+            24,
+            9,
+            19,
+            &cfg,
+            false,
+        );
+        assert!(store.placements.is_empty());
+    }
+
+    #[test]
     fn decodes_file_transmission_like_fastfetch_kitty_direct() {
         let mut store = KittyDirectStore::default();
+        let cfg = KittyConfig::default();
         let png_1x1 = STANDARD
             .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
             .unwrap();
@@ -534,7 +683,8 @@ mod tests {
             24,
             9,
             19,
-            260,
+            &cfg,
+            false,
         );
         let _ = fs::remove_file(&path);
         assert!(matches!(res.action, KittyActionOutcome::Placed { cols_occupied: 1, rows_occupied: 1, .. }));
@@ -544,6 +694,7 @@ mod tests {
     #[test]
     fn decodes_zlib_compressed_rgba() {
         let mut store = KittyDirectStore::default();
+        let cfg = KittyConfig::default();
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&[255, 0, 128, 255]).unwrap();
         let compressed = enc.finish().unwrap();
@@ -558,9 +709,10 @@ mod tests {
             24,
             9,
             19,
-            260,
+            &cfg,
+            false,
         );
         assert_eq!(store.placements.len(), 1);
-        assert_eq!(store.placements[0].rgba, vec![255, 0, 128, 255]);
+        assert_eq!(store.placements[0].rgba.as_slice(), &[255, 0, 128, 255]);
     }
 }
