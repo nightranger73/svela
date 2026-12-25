@@ -8,10 +8,11 @@ mod renderer;
 mod sv_panel;
 mod syntax;
 mod term;
+mod watcher;
 
 use anyhow::Result;
 use cli::{parse_cli_args, CliAction, CliLaunchOptions};
-use clipboard::{ClipboardManager, GridPoint, SelectionTarget, TextSelection};
+use clipboard::{ClipboardManager, ClipboardReadKind, GridPoint, SelectionTarget, TextSelection};
 use config::{CompiledKeybindings, SvelaConfig};
 use dir_tree::DirTreePanel;
 use kitty::KittyDirectStore;
@@ -20,11 +21,11 @@ use renderer::{DirTreeHit, HintsOverlayState, Renderer, SearchOverlayState};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use sv_panel::{error_payload, load_preview_payload, PreviewCommand, PreviewPayload, SidePreviewPanel};
 use term::{ClickedTarget, HintTarget, ScreenHint, TerminalGrid};
+use watcher::{FileWatcher, WatchEvent};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -36,7 +37,12 @@ use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 pub enum AppEvent {
     PtyBytes(Vec<u8>),
     PtyExited,
-    Tick,
+    ConfigChanged,
+    SvWatchChanged,
+    ClipboardRead {
+        kind: ClipboardReadKind,
+        text: Option<String>,
+    },
     SyncFlush,
     SvLoaded {
         request_id: u64,
@@ -54,7 +60,7 @@ struct SvelaApp {
     config_mtime: Option<SystemTime>,
     font_size_pt: f32,
     proxy: EventLoopProxy<AppEvent>,
-    watching_flag: Arc<AtomicBool>,
+    watcher: Option<FileWatcher>,
     sv_load_seq: u64,
     sync_dirty: bool,
     sync_timer_armed: bool,
@@ -98,7 +104,7 @@ impl SvelaApp {
         config: SvelaConfig,
         launch: CliLaunchOptions,
         proxy: EventLoopProxy<AppEvent>,
-        watching_flag: Arc<AtomicBool>,
+        watcher: Option<FileWatcher>,
     ) -> Self {
         let width_pct = config.sv_panel.default_width_pct;
         let word_wrap = config.sv_panel.word_wrap;
@@ -119,7 +125,7 @@ impl SvelaApp {
             config_mtime,
             font_size_pt,
             proxy,
-            watching_flag,
+            watcher,
             sv_load_seq: 0,
             sync_dirty: false,
             sync_timer_armed: false,
@@ -195,10 +201,24 @@ impl SvelaApp {
         });
     }
 
+    fn sync_sv_watcher(&self) {
+        if let Some(watcher) = &self.watcher {
+            watcher.watch_sv_path(self.sv_panel.watch_path());
+        }
+    }
+
+    fn request_clipboard_read(&self, kind: ClipboardReadKind) {
+        let primary = matches!(kind, ClipboardReadKind::PastePrimary);
+        let proxy = self.proxy.clone();
+        ClipboardManager::spawn_system_read(primary, move |text| {
+            let _ = proxy.send_event(AppEvent::ClipboardRead { kind, text });
+        });
+    }
+
     fn dismiss_sv_panel(&mut self) {
         self.sv_load_seq = self.sv_load_seq.wrapping_add(1);
         self.sv_panel.dismiss();
-        self.watching_flag.store(false, Ordering::Relaxed);
+        self.sync_sv_watcher();
         if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
             self.selection = None;
         }
@@ -870,8 +890,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 }
                 self.sv_panel
                     .apply_loaded_payload(&path, payload, line, watch, true);
-                self.watching_flag
-                    .store(self.sv_panel.is_watching(), Ordering::Relaxed);
+                self.sync_sv_watcher();
                 if matches!(self.selection, Some(s) if s.target == SelectionTarget::SvPanel) {
                     self.selection = None;
                 }
@@ -880,20 +899,55 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     win.request_redraw();
                 }
             }
-            AppEvent::Tick => {
-                let mut needs_redraw = false;
-                if self.sv_panel.poll_watch_reload() {
-                    needs_redraw = true;
-                }
+            AppEvent::ConfigChanged => {
                 if self.poll_config_reload() {
-                    needs_redraw = true;
-                }
-                if needs_redraw {
                     if let Some(win) = &self.window {
                         win.request_redraw();
                     }
                 }
             }
+            AppEvent::SvWatchChanged => {
+                if self.sv_panel.poll_watch_reload() {
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                }
+            }
+            AppEvent::ClipboardRead { kind, text } => match kind {
+                ClipboardReadKind::Paste => {
+                    let chosen = text
+                        .filter(|t| !t.is_empty())
+                        .inspect(|t| self.clipboard.record(t.clone()))
+                        .or_else(|| self.clipboard.latest_entry());
+                    if let Some(payload) = chosen {
+                        self.paste_text_to_pty(&payload);
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                    }
+                }
+                ClipboardReadKind::PastePrimary => {
+                    let chosen = text
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| self.clipboard.latest_entry());
+                    if let Some(payload) = chosen {
+                        self.paste_text_to_pty(&payload);
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                    }
+                }
+                ClipboardReadKind::SyncHistory => {
+                    if let Some(t) = text.filter(|t| !t.is_empty()) {
+                        self.clipboard.record(t);
+                        if self.clipboard.is_open() {
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                    }
+                }
+            },
             AppEvent::PtyExited => {
                 event_loop.exit();
             }
@@ -1002,12 +1056,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                         return;
                     }
                     if state == ElementState::Pressed && !self.clipboard.is_open() {
-                        if let Some(text) = self.clipboard.paste_primary() {
-                            self.paste_text_to_pty(&text);
-                            if let Some(win) = &self.window {
-                                win.request_redraw();
-                            }
-                        }
+                        self.request_clipboard_read(ClipboardReadKind::PastePrimary);
                     }
                     return;
                 }
@@ -1425,7 +1474,9 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     self.search_open = false;
                     self.hints_open = false;
                     self.dir_tree.close();
-                    self.clipboard.toggle_history();
+                    if self.clipboard.toggle_history_instant() {
+                        self.request_clipboard_read(ClipboardReadKind::SyncHistory);
+                    }
                     self.update_cursor_icon();
                     if let Some(win) = &self.window {
                         win.request_redraw();
@@ -1625,14 +1676,9 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     return;
                 }
 
-                // Paste from system clipboard / history (default Ctrl+Shift+V)
+                // Paste from system clipboard / history (default Ctrl+Shift+V) — non-blocking async read
                 if matches_kb(self.keybindings.paste) {
-                    if let Some(text) = self.clipboard.paste() {
-                        self.paste_text_to_pty(&text);
-                    }
-                    if let Some(win) = &self.window {
-                        win.request_redraw();
-                    }
+                    self.request_clipboard_read(ClipboardReadKind::Paste);
                     return;
                 }
 
@@ -1640,6 +1686,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 if matches_kb(self.keybindings.command_output) {
                     if let Some(output) = self.term.last_command_output() {
                         self.sv_panel.open_inline_text("command-output.txt", &output);
+                        self.sync_sv_watcher();
                         self.update_cursor_icon();
                         if let Some(win) = &self.window {
                             win.request_redraw();
@@ -1857,6 +1904,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                     self.sv_panel.step_sibling(-1)
                                 };
                                 if changed {
+                                    self.sync_sv_watcher();
                                     self.selection = None;
                                     if let Some(win) = &self.window {
                                         win.request_redraw();
@@ -1871,6 +1919,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                     self.sv_panel.step_sibling(1)
                                 };
                                 if changed {
+                                    self.sync_sv_watcher();
                                     self.selection = None;
                                     if let Some(win) = &self.window {
                                         win.request_redraw();
@@ -1885,6 +1934,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                     self.sv_panel.step_sibling(-1)
                                 };
                                 if changed {
+                                    self.sync_sv_watcher();
                                     self.selection = None;
                                     if let Some(win) = &self.window {
                                         win.request_redraw();
@@ -1899,6 +1949,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                                     self.sv_panel.step_sibling(1)
                                 };
                                 if changed {
+                                    self.sync_sv_watcher();
                                     self.selection = None;
                                     if let Some(win) = &self.window {
                                         win.request_redraw();
@@ -2087,7 +2138,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     };
                     renderer.render(
                         &self.config,
-                        &self.term,
+                        &mut self.term,
                         &self.kitty,
                         &mut self.sv_panel,
                         &self.dir_tree,
@@ -2198,24 +2249,19 @@ fn main() -> Result<()> {
     let config = SvelaConfig::load_or_default()?;
     let event_loop: EventLoop<AppEvent> = EventLoop::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    let watching_flag = Arc::new(AtomicBool::new(false));
 
-    // Adaptive background ticker: 450ms when sv --watch is active, 1500ms when idle for config reload
-    let tick_proxy = proxy.clone();
-    let tick_watching = watching_flag.clone();
-    std::thread::spawn(move || loop {
-        let delay = if tick_watching.load(Ordering::Relaxed) {
-            Duration::from_millis(450)
-        } else {
-            Duration::from_millis(1500)
+    // Native Linux inotify watcher: 0 idle CPU wakeups, instant hot-reload for config & sv --watch
+    let watch_proxy = proxy.clone();
+    let watcher = FileWatcher::start(SvelaConfig::config_path(), move |ev| {
+        let app_ev = match ev {
+            WatchEvent::ConfigChanged => AppEvent::ConfigChanged,
+            WatchEvent::SvWatchChanged => AppEvent::SvWatchChanged,
         };
-        std::thread::sleep(delay);
-        if tick_proxy.send_event(AppEvent::Tick).is_err() {
-            break;
-        }
-    });
+        let _ = watch_proxy.send_event(app_ev);
+    })
+    .ok();
 
-    let mut app = SvelaApp::new(config, launch, proxy, watching_flag);
+    let mut app = SvelaApp::new(config, launch, proxy, watcher);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
