@@ -123,7 +123,11 @@ impl DirTreePanel {
         }
 
         let root_clone = self.root.clone();
-        self.walk_dir(&root_clone, 0);
+        let mut visited = HashSet::new();
+        if let Ok(canon) = fs::canonicalize(&root_clone) {
+            visited.insert(canon);
+        }
+        self.walk_dir(&root_clone, 0, &mut visited);
 
         if let Some(prev) = prev_path {
             if let Some(idx) = self.entries.iter().position(|e| e.path == prev) {
@@ -138,7 +142,7 @@ impl DirTreePanel {
         }
     }
 
-    fn walk_dir(&mut self, dir: &Path, depth: usize) {
+    fn walk_dir(&mut self, dir: &Path, depth: usize, visited: &mut HashSet<PathBuf>) {
         if depth > MAX_TREE_DEPTH || self.entries.len() >= MAX_TREE_ENTRIES {
             return;
         }
@@ -149,7 +153,6 @@ impl DirTreePanel {
             .filter_map(|res| res.ok())
             .filter_map(|ent| {
                 let path = ent.path();
-                // Use symlink_metadata-safe is_dir check to avoid recursive symlink traps while following valid dir links
                 if !path.is_dir() {
                     return None;
                 }
@@ -161,7 +164,7 @@ impl DirTreePanel {
             })
             .collect();
 
-        children.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        children.sort_by_cached_key(|a| a.0.to_lowercase());
 
         for (name, path) in children {
             if self.entries.len() >= MAX_TREE_ENTRIES {
@@ -178,7 +181,12 @@ impl DirTreePanel {
                 is_parent: false,
             });
             if is_expanded {
-                self.walk_dir(&path, depth + 1);
+                if let Ok(canon) = fs::canonicalize(&path) {
+                    if visited.insert(canon.clone()) {
+                        self.walk_dir(&path, depth + 1, visited);
+                        visited.remove(&canon);
+                    }
+                }
             }
         }
     }
