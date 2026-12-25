@@ -1,5 +1,6 @@
 use anyhow::{bail, Result};
 use flate2::read::{DeflateDecoder, GzDecoder};
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -385,17 +386,17 @@ pub fn load_preview_payload(
     }
 
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" => {
-            let img = image::open(path)?.to_rgba8();
-            let (width, height) = img.dimensions();
-            Ok(PreviewPayload::Image {
+        "png" | "jpg" | "jpeg" | "jfif" | "jpe" | "webp" | "gif" | "bmp" | "ico" | "tif"
+        | "tiff" | "avif" | "heic" | "heif" => match decode_image_with_fallbacks(path) {
+            Ok((width, height, rgba)) => Ok(PreviewPayload::Image {
                 cache_id,
                 path: path.to_path_buf(),
                 width,
                 height,
-                rgba: img.into_raw(),
-            })
-        }
+                rgba,
+            }),
+            Err(reason) => Ok(incompatible_image_payload(path, &reason)),
+        },
         "svg" => {
             let source_lines = read_text_lines_bounded(path).unwrap_or_default();
             let raster = rasterize_svg(path);
@@ -536,6 +537,170 @@ fn read_text_lines_bounded(path: &Path) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+pub fn error_payload(path: &Path, message: &str) -> PreviewPayload {
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("preview");
+    let md = format!(
+        "# Unable to preview: {display_name}\n\n> {}\n\n{}\n",
+        path.display(),
+        message
+    );
+    PreviewPayload::Text {
+        path: path.to_path_buf(),
+        lines: md.lines().map(str::to_string).collect(),
+        is_markdown: true,
+        highlight_line: None,
+    }
+}
+
+fn decode_image_with_fallbacks(path: &Path) -> std::result::Result<(u32, u32, Vec<u8>), String> {
+    // 1. Native decoding using magic-byte format detection (handles e.g. WebP/PNG renamed to .jpg)
+    let native_err = match ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
+        Ok(reader) => match reader.into_decoder() {
+            Ok(mut decoder) => {
+                let orientation = decoder.orientation().ok();
+                match DynamicImage::from_decoder(decoder) {
+                    Ok(mut dyn_img) => {
+                        if let Some(orient) = orientation {
+                            dyn_img.apply_orientation(orient);
+                        }
+                        let rgba = dyn_img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        if w > 0 && h > 0 {
+                            return Ok((w, h, rgba.into_raw()));
+                        }
+                        "Decoded image has zero dimensions".to_string()
+                    }
+                    Err(err) => err.to_string(),
+                }
+            }
+            Err(err) => err.to_string(),
+        },
+        Err(err) => err.to_string(),
+    };
+
+    // 2. CLI fallbacks for CMYK/YCCK/non-standard JPEGs, AVIF/HEIC/TIFF/BMP, or slightly damaged files
+    if let Some(decoded) = decode_image_cli_fallback(path) {
+        return Ok(decoded);
+    }
+
+    Err(native_err)
+}
+
+fn decode_image_cli_fallback(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let mut first_frame_arg = path.as_os_str().to_os_string();
+    first_frame_arg.push("[0]");
+
+    for bin in ["magick", "convert"] {
+        if let Ok(output) = Command::new(bin)
+            .arg(&first_frame_arg)
+            .arg("png:-")
+            .output()
+        {
+            if output.status.success() && !output.stdout.is_empty() {
+                if let Ok(img) = image::load_from_memory(&output.stdout) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    if w > 0 && h > 0 {
+                        return Some((w, h, rgba.into_raw()));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(output) = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+        .output()
+    {
+        if output.status.success() && !output.stdout.is_empty() {
+            if let Ok(img) = image::load_from_memory(&output.stdout) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                if w > 0 && h > 0 {
+                    return Some((w, h, rgba.into_raw()));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn describe_magic_header(bytes: &[u8]) -> &'static str {
+    if bytes.is_empty() {
+        return "empty file (0 bytes)";
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "JPEG header (FF D8 FF)";
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return "PNG header";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "WebP header";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "GIF header";
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return "ISO BMFF / AVIF / HEIC container";
+    }
+    if bytes.starts_with(b"<!DOCTYPE")
+        || bytes.starts_with(b"<html")
+        || bytes.starts_with(b"<HTML")
+        || bytes.starts_with(b"<?xml")
+    {
+        return "HTML/XML text (not a binary image)";
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "PDF document";
+    }
+    "unrecognized binary/text signature"
+}
+
+fn incompatible_image_payload(path: &Path, native_err: &str) -> PreviewPayload {
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image");
+    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let header_bytes = read_bytes_bounded(path, 16)
+        .map(|(b, _)| b)
+        .unwrap_or_default();
+    let magic_desc = describe_magic_header(&header_bytes);
+    let hex_preview: String = if header_bytes.is_empty() {
+        "(empty)".to_string()
+    } else {
+        header_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let md = format!(
+        "# Incompatible or Corrupted Image\n\n\
+         > `{display_name}` · {} · Detected: {magic_desc}\n\n\
+         ---\n\n\
+         Svela could not render this image using magic-byte detection or external fallbacks (`magick`, `convert`, `ffmpeg`).\n\n\
+         - **Decoder error**: `{native_err}`\n\
+         - **Magic bytes**: `{hex_preview}`\n\n\
+         The file may be **corrupted**, **truncated**, or saved in an unsupported format.\n",
+        format_size_human(file_size),
+    );
+    PreviewPayload::Text {
+        path: path.to_path_buf(),
+        lines: md.lines().map(str::to_string).collect(),
+        is_markdown: true,
+        highlight_line: None,
+    }
+}
+
 fn is_media_ext(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -544,7 +709,25 @@ fn is_media_ext(path: &Path) -> bool {
         .to_lowercase();
     matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "mp4" | "webm" | "mkv" | "mov"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "jfif"
+            | "jpe"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "svg"
+            | "mp4"
+            | "webm"
+            | "mkv"
+            | "mov"
     )
 }
 
@@ -1554,6 +1737,45 @@ mod sv_panel_tests {
                 assert!(lines.iter().any(|l| l.contains("7f 45 4c 46")));
             }
             _ => panic!("expected hex text preview for binary file"),
+        }
+    }
+
+    #[test]
+    fn decodes_mismatched_extension_via_magic_bytes_and_reports_corrupt_jpg() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        // Valid 1x1 PNG saved with a .jpg extension must decode via magic bytes
+        let png_bytes = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+            .unwrap();
+        let renamed_path = std::env::temp_dir().join("svela_test_png_named_as.jpg");
+        fs::write(&renamed_path, &png_bytes).unwrap();
+        let ok_payload = load_preview_payload(&renamed_path, None, SV_CACHE_ID_BASE).unwrap();
+        let _ = fs::remove_file(&renamed_path);
+        assert!(matches!(
+            ok_payload,
+            PreviewPayload::Image {
+                width: 1,
+                height: 1,
+                ..
+            }
+        ));
+
+        // Corrupted .jpg must open an incompatibility report inside the sv panel
+        let corrupt_path = std::env::temp_dir().join("svela_test_corrupt.jpg");
+        fs::write(&corrupt_path, b"\xff\xd8\xff\xe0corrupted-payload").unwrap();
+        let err_payload = load_preview_payload(&corrupt_path, None, SV_CACHE_ID_BASE).unwrap();
+        let _ = fs::remove_file(&corrupt_path);
+        match err_payload {
+            PreviewPayload::Text {
+                lines, is_markdown, ..
+            } => {
+                assert!(is_markdown);
+                assert!(lines.iter().any(|l| l.contains("Incompatible or Corrupted Image")));
+                assert!(lines.iter().any(|l| l.contains("JPEG header")));
+            }
+            _ => panic!("expected markdown diagnostic notice for corrupted jpg"),
         }
     }
 }
