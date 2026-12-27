@@ -13,7 +13,7 @@ mod watcher;
 use anyhow::Result;
 use cli::{parse_cli_args, CliAction, CliLaunchOptions};
 use clipboard::{ClipboardManager, ClipboardReadKind, GridPoint, SelectionTarget, TextSelection};
-use config::{CompiledKeybindings, SvelaConfig};
+use config::{CompiledKeybindings, SvelaConfig, WindowState};
 use dir_tree::DirTreePanel;
 use kitty::KittyDirectStore;
 use pty::PtySession;
@@ -27,7 +27,7 @@ use sv_panel::{error_payload, load_preview_payload, PreviewCommand, PreviewPaylo
 use term::{ClickedTarget, HintTarget, ScreenHint, TerminalGrid};
 use watcher::{FileWatcher, WatchEvent};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -65,6 +65,8 @@ struct SvelaApp {
     sync_dirty: bool,
     sync_timer_armed: bool,
     window: Option<Arc<Window>>,
+    window_state: WindowState,
+    window_state_dirty: bool,
     renderer: Option<Renderer>,
     pty: Option<PtySession>,
     term: TerminalGrid,
@@ -130,6 +132,8 @@ impl SvelaApp {
             sync_dirty: false,
             sync_timer_armed: false,
             window: None,
+            window_state: WindowState::load(),
+            window_state_dirty: false,
             renderer: None,
             pty: None,
             term,
@@ -199,6 +203,43 @@ impl SvelaApp {
                 payload,
             });
         });
+    }
+
+    fn capture_window_geometry(&mut self) {
+        let Some(win) = &self.window else {
+            return;
+        };
+        if win.is_maximized() || win.fullscreen().is_some() {
+            return;
+        }
+        let scale = win.scale_factor().max(0.5);
+        let logical = win.inner_size().to_logical::<f64>(scale);
+        if logical.width >= 200.0 && logical.height >= 120.0 {
+            let next_w = logical.width.round();
+            let next_h = logical.height.round();
+            if (self.window_state.width - next_w).abs() >= 1.0
+                || (self.window_state.height - next_h).abs() >= 1.0
+            {
+                self.window_state.width = next_w;
+                self.window_state.height = next_h;
+                self.window_state_dirty = true;
+            }
+        }
+        if let Ok(pos) = win.outer_position() {
+            if self.window_state.x != Some(pos.x) || self.window_state.y != Some(pos.y) {
+                self.window_state.x = Some(pos.x);
+                self.window_state.y = Some(pos.y);
+                self.window_state_dirty = true;
+            }
+        }
+    }
+
+    fn persist_window_state(&mut self) {
+        self.capture_window_geometry();
+        if self.window_state_dirty {
+            self.window_state.save();
+            self.window_state_dirty = false;
+        }
     }
 
     fn sync_sv_watcher(&self) {
@@ -748,13 +789,17 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
             .clone()
             .unwrap_or_else(|| "svela".to_string());
 
-        let attrs = WindowAttributes::default()
+        let saved_geom = self.window_state.sanitized();
+        let mut attrs = WindowAttributes::default()
             .with_title(title)
-            .with_inner_size(LogicalSize::new(1080.0, 680.0))
+            .with_inner_size(LogicalSize::new(saved_geom.width, saved_geom.height))
             .with_decorations(self.config.window.show_titlebar)
             .with_transparent(
                 self.config.window.opacity < 1.0 || self.config.window.border_radius > 0,
             );
+        if let (Some(x), Some(y)) = (saved_geom.x, saved_geom.y) {
+            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+        }
 
         #[cfg(target_os = "linux")]
         let attrs = {
@@ -771,6 +816,9 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 .create_window(attrs)
                 .expect("failed to create Wayland/X11 window"),
         );
+        if let (Some(x), Some(y)) = (saved_geom.x, saved_geom.y) {
+            window.set_outer_position(PhysicalPosition::new(x, y));
+        }
 
         let renderer = pollster::block_on(Renderer::new(window.clone(), &self.config))
             .expect("wgpu initialization failed");
@@ -949,6 +997,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                 }
             },
             AppEvent::PtyExited => {
+                self.persist_window_state();
                 event_loop.exit();
             }
         }
@@ -961,16 +1010,36 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.persist_window_state();
+                event_loop.exit();
+            }
+            WindowEvent::Moved(pos) => {
+                let can_record = self
+                    .window
+                    .as_ref()
+                    .map(|w| !w.is_maximized() && w.fullscreen().is_none())
+                    .unwrap_or(false);
+                if can_record
+                    && (self.window_state.x != Some(pos.x) || self.window_state.y != Some(pos.y))
+                {
+                    self.window_state.x = Some(pos.x);
+                    self.window_state.y = Some(pos.y);
+                    self.window_state_dirty = true;
+                }
+            }
             WindowEvent::ModifiersChanged(m) => {
                 self.modifiers = m.state();
                 self.update_cursor_icon();
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
-                if !focused && !self.dragging_divider && !self.selecting {
-                    self.cursor_inside = false;
-                    self.set_cursor_icon(CursorIcon::Default);
+                if !focused {
+                    self.persist_window_state();
+                    if !self.dragging_divider && !self.selecting {
+                        self.cursor_inside = false;
+                        self.set_cursor_icon(CursorIcon::Default);
+                    }
                 }
             }
             WindowEvent::DroppedFile(path) => {
@@ -2112,6 +2181,7 @@ impl ApplicationHandler<AppEvent> for SvelaApp {
                     renderer.resize(new_size);
                 }
                 self.sync_grid_size(new_size.width, new_size.height);
+                self.capture_window_geometry();
                 if let Some(win) = &self.window {
                     win.request_redraw();
                 }
