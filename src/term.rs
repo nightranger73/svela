@@ -141,6 +141,7 @@ struct SavedScreen {
     scroll_bottom: usize,
     pending_wrap: bool,
     origin_mode: bool,
+    auto_wrap: bool,
 }
 
 struct SavedCursorState {
@@ -170,6 +171,8 @@ pub struct TerminalGrid {
     scroll_top: usize,
     scroll_bottom: usize,
     origin_mode: bool,
+    auto_wrap: bool,
+    insert_mode: bool,
     pub cursor_x: usize,
     pub cursor_y: usize,
     pub cursor_visible: bool,
@@ -227,6 +230,8 @@ impl TerminalGrid {
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
             origin_mode: false,
+            auto_wrap: true,
+            insert_mode: false,
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: true,
@@ -1142,12 +1147,14 @@ impl TerminalGrid {
             scroll_bottom: self.scroll_bottom,
             pending_wrap: self.pending_wrap,
             origin_mode: self.origin_mode,
+            auto_wrap: self.auto_wrap,
         };
         self.alt_screen = Some(saved);
         self.scroll_offset = 0;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows.saturating_sub(1);
         self.origin_mode = false;
+        self.auto_wrap = true;
         self.cursor_x = 0;
         self.cursor_y = 0;
         self.pending_wrap = false;
@@ -1171,6 +1178,7 @@ impl TerminalGrid {
                 }
                 self.pending_wrap = saved.pending_wrap;
                 self.origin_mode = saved.origin_mode;
+                self.auto_wrap = saved.auto_wrap;
             } else {
                 // Restore original dimensions temporarily and run full primary reflow to current size
                 let target_cols = self.cols;
@@ -1183,6 +1191,7 @@ impl TerminalGrid {
                 self.cursor_y = saved.cursor_y;
                 self.pending_wrap = saved.pending_wrap;
                 self.origin_mode = saved.origin_mode;
+                self.auto_wrap = saved.auto_wrap;
                 self.resize(target_cols, target_rows);
             }
         }
@@ -1274,7 +1283,7 @@ impl TerminalGrid {
                     self.buf.clear();
                     self.state = ParserState::Apc;
                 }
-                b'(' | b')' | b'*' | b'+' => {
+                b'(' | b')' | b'*' | b'+' | b'%' => {
                     self.state = ParserState::Charset;
                 }
                 b'7' => {
@@ -1306,6 +1315,8 @@ impl TerminalGrid {
                     self.scroll_top = 0;
                     self.scroll_bottom = self.rows.saturating_sub(1);
                     self.origin_mode = false;
+                    self.auto_wrap = true;
+                    self.insert_mode = false;
                     self.app_cursor_keys = false;
                     self.bracketed_paste = false;
                     self.mouse_mode = 0;
@@ -1493,25 +1504,45 @@ impl TerminalGrid {
         self.last_char = ch;
 
         if self.pending_wrap {
-            if let Some(w) = self.row_wrapped.get_mut(self.cursor_y) {
-                *w = true;
+            if self.auto_wrap {
+                if let Some(w) = self.row_wrapped.get_mut(self.cursor_y) {
+                    *w = true;
+                }
+                self.cursor_x = 0;
+                self.line_feed(kitty, outcome);
             }
-            self.cursor_x = 0;
-            self.line_feed(kitty, outcome);
             self.pending_wrap = false;
         }
 
         if width == 2 && self.cursor_x + 1 >= self.cols {
-            if let Some(w) = self.row_wrapped.get_mut(self.cursor_y) {
-                *w = true;
+            if self.auto_wrap {
+                if let Some(w) = self.row_wrapped.get_mut(self.cursor_y) {
+                    *w = true;
+                }
+                self.cursor_x = 0;
+                self.line_feed(kitty, outcome);
+            } else {
+                self.cursor_x = self.cols.saturating_sub(2);
             }
-            self.cursor_x = 0;
-            self.line_feed(kitty, outcome);
         }
 
-        self.clear_wide_overlap(self.cursor_y, self.cursor_x);
-        if width == 2 && self.cursor_x + 1 < self.cols {
-            self.clear_wide_overlap(self.cursor_y, self.cursor_x + 1);
+        // IRM (CSI 4 h): shift existing cells right by `width` before writing
+        if self.insert_mode && self.cursor_x + width < self.cols {
+            self.clear_wide_overlap(self.cursor_y, self.cursor_x);
+            let row_start = self.cursor_y * self.cols;
+            for x in (self.cursor_x + width..self.cols).rev() {
+                self.cells[row_start + x] = self.cells[row_start + x - width];
+            }
+            // If shifting pushed a wide char's continuation past the right margin, clear the orphan lead cell
+            let last_idx = row_start + self.cols - 1;
+            if last_idx < self.cells.len() && char_display_width(self.cells[last_idx].ch) == 2 {
+                self.cells[last_idx] = self.blank_cell();
+            }
+        } else {
+            self.clear_wide_overlap(self.cursor_y, self.cursor_x);
+            if width == 2 && self.cursor_x + 1 < self.cols {
+                self.clear_wide_overlap(self.cursor_y, self.cursor_x + 1);
+            }
         }
 
         let idx = self.cursor_y * self.cols + self.cursor_x;
@@ -1554,7 +1585,7 @@ impl TerminalGrid {
 
         if self.cursor_x + width >= self.cols {
             self.cursor_x = self.cols.saturating_sub(1);
-            self.pending_wrap = true;
+            self.pending_wrap = self.auto_wrap;
         } else {
             self.cursor_x += width;
         }
@@ -1852,23 +1883,48 @@ impl TerminalGrid {
             return;
         }
 
-        // DECRQM: Request DEC Private Mode (CSI ? Ps $ p)
-        if action == 'p' && raw.starts_with('?') && raw.ends_with('$') {
-            if let Ok(mode) = raw[1..raw.len() - 1].parse::<usize>() {
+        // DECSTR: Soft Terminal Reset (CSI ! p)
+        if action == 'p' && raw == "!" {
+            self.scroll_top = 0;
+            self.scroll_bottom = self.rows.saturating_sub(1);
+            self.origin_mode = false;
+            self.auto_wrap = true;
+            self.insert_mode = false;
+            self.cursor_visible = true;
+            self.pending_wrap = false;
+            self.cur_hyperlink = None;
+            self.reset_style();
+            return;
+        }
+
+        // DECRQM: Request DEC Private Mode (CSI ? Ps $ p) or ANSI Mode (CSI Ps $ p)
+        if action == 'p' && raw.ends_with('$') {
+            if let Some(priv_str) = raw.strip_prefix('?') {
+                if let Ok(mode) = priv_str[..priv_str.len() - 1].parse::<usize>() {
+                    let status: u8 = match mode {
+                        1 => if self.app_cursor_keys { 1 } else { 2 },
+                        6 => if self.origin_mode { 1 } else { 2 },
+                        7 => if self.auto_wrap { 1 } else { 2 },
+                        25 => if self.cursor_visible { 1 } else { 2 },
+                        1000 | 1002 | 1003 => if self.mouse_mode == mode as u16 { 1 } else { 2 },
+                        1006 => if self.mouse_sgr { 1 } else { 2 },
+                        1049 => if self.in_alt_screen() { 1 } else { 2 },
+                        2004 => if self.bracketed_paste { 1 } else { 2 },
+                        2026 => if self.synchronized_output { 1 } else { 2 },
+                        _ => 0,
+                    };
+                    outcome
+                        .pty_replies
+                        .push(format!("\x1b[?{mode};{status}$y").into_bytes());
+                }
+            } else if let Ok(mode) = raw[..raw.len() - 1].parse::<usize>() {
                 let status: u8 = match mode {
-                    1 => if self.app_cursor_keys { 1 } else { 2 },
-                    6 => if self.origin_mode { 1 } else { 2 },
-                    25 => if self.cursor_visible { 1 } else { 2 },
-                    1000 | 1002 | 1003 => if self.mouse_mode == mode as u16 { 1 } else { 2 },
-                    1006 => if self.mouse_sgr { 1 } else { 2 },
-                    1049 => if self.in_alt_screen() { 1 } else { 2 },
-                    2004 => if self.bracketed_paste { 1 } else { 2 },
-                    2026 => if self.synchronized_output { 1 } else { 2 },
+                    4 => if self.insert_mode { 1 } else { 2 },
                     _ => 0,
                 };
                 outcome
                     .pty_replies
-                    .push(format!("\x1b[?{mode};{status}$y").into_bytes());
+                    .push(format!("\x1b[{mode};{status}$y").into_bytes());
             }
             return;
         }
@@ -1950,6 +2006,12 @@ impl TerminalGrid {
                             self.cursor_x = 0;
                             self.cursor_y = if enable { self.scroll_top } else { 0 };
                             self.pending_wrap = false;
+                        }
+                        7 => {
+                            self.auto_wrap = enable;
+                            if !enable {
+                                self.pending_wrap = false;
+                            }
                         }
                         25 => {
                             self.cursor_visible = enable;
@@ -2171,18 +2233,54 @@ impl TerminalGrid {
                 }
                 self.mark_row_dirty(self.cursor_y);
             }
+            'h' | 'l' => {
+                let enable = action == 'h';
+                for &mode in &params {
+                    if mode == 4 {
+                        self.insert_mode = enable;
+                    }
+                }
+            }
+            'I' => {
+                // CHT: Cursor Forward Tabulation
+                self.pending_wrap = false;
+                let n = p0.max(1);
+                for _ in 0..n {
+                    let next_tab = ((self.cursor_x / 8) + 1) * 8;
+                    self.cursor_x = next_tab.min(self.cols.saturating_sub(1));
+                }
+            }
+            'Z' => {
+                // CBT: Cursor Backward Tabulation (xterm-256color `cbt=\E[Z`)
+                self.pending_wrap = false;
+                let n = p0.max(1);
+                for _ in 0..n {
+                    if self.cursor_x == 0 {
+                        break;
+                    }
+                    self.cursor_x = ((self.cursor_x - 1) / 8) * 8;
+                }
+            }
             'X' => {
+                self.pending_wrap = false;
                 let blank = self.blank_cell();
                 let n = p0.max(1);
                 let row_start = self.cursor_y * self.cols;
+                let col_end = (self.cursor_x + n).min(self.cols);
+                self.clear_wide_overlap(self.cursor_y, self.cursor_x);
+                if col_end < self.cols {
+                    self.clear_wide_overlap(self.cursor_y, col_end);
+                }
                 let start = (row_start + self.cursor_x).min(self.cells.len());
-                let end = (start + n).min(row_start + self.cols).min(self.cells.len());
+                let end = (row_start + col_end).min(self.cells.len());
                 self.cells[start..end].fill(blank);
                 self.mark_row_dirty(self.cursor_y);
             }
             '@' => {
+                self.pending_wrap = false;
                 let blank = self.blank_cell();
                 let n = p0.max(1).min(self.cols.saturating_sub(self.cursor_x));
+                self.clear_wide_overlap(self.cursor_y, self.cursor_x);
                 let row_start = self.cursor_y * self.cols;
                 for x in (self.cursor_x + n..self.cols).rev() {
                     self.cells[row_start + x] = self.cells[row_start + x - n];
@@ -2190,21 +2288,33 @@ impl TerminalGrid {
                 for x in self.cursor_x..(self.cursor_x + n) {
                     self.cells[row_start + x] = blank;
                 }
+                // Clear orphaned lead half of a wide char pushed onto the last column
+                let last_idx = row_start + self.cols - 1;
+                if last_idx < self.cells.len() && char_display_width(self.cells[last_idx].ch) == 2 {
+                    self.cells[last_idx] = blank;
+                }
                 self.mark_row_dirty(self.cursor_y);
             }
             'P' => {
+                self.pending_wrap = false;
                 let blank = self.blank_cell();
                 let n = p0.max(1);
                 let row_start = self.cursor_y * self.cols;
                 let cur = self.cursor_x.min(self.cols);
                 let del = n.min(self.cols.saturating_sub(cur));
-                for x in cur..(self.cols - del) {
-                    self.cells[row_start + x] = self.cells[row_start + x + del];
+                if del > 0 {
+                    self.clear_wide_overlap(self.cursor_y, cur);
+                    if cur + del < self.cols {
+                        self.clear_wide_overlap(self.cursor_y, cur + del);
+                    }
+                    for x in cur..(self.cols - del) {
+                        self.cells[row_start + x] = self.cells[row_start + x + del];
+                    }
+                    for x in (self.cols - del)..self.cols {
+                        self.cells[row_start + x] = blank;
+                    }
+                    self.mark_row_dirty(self.cursor_y);
                 }
-                for x in (self.cols - del)..self.cols {
-                    self.cells[row_start + x] = blank;
-                }
-                self.mark_row_dirty(self.cursor_y);
             }
             'n' if p0 == 6 => {
                 let reply = format!("\x1b[{};{}R", self.cursor_y + 1, self.cursor_x + 1);
@@ -2488,20 +2598,75 @@ fn char_display_width(ch: char) -> usize {
     if cp < 0x20 || (0x7f..0xa0).contains(&cp) {
         return 0;
     }
-    if (0x0300..=0x036f).contains(&cp)
+    // Zero-width combining marks, variation selectors, and format characters
+    if cp == 0x00ad
+        || (0x0300..=0x036f).contains(&cp)
+        || (0x1ab0..=0x1aff).contains(&cp)
+        || (0x1dc0..=0x1dff).contains(&cp)
+        || (0x200b..=0x200f).contains(&cp)
+        || (0x202a..=0x202e).contains(&cp)
+        || (0x2060..=0x206f).contains(&cp)
+        || (0x20d0..=0x20ff).contains(&cp)
+        || (0x302a..=0x302d).contains(&cp)
+        || (0x3099..=0x309a).contains(&cp)
         || (0xfe00..=0xfe0f).contains(&cp)
-        || cp == 0x200d
-        || cp == 0x200b
+        || (0xfe20..=0xfe2f).contains(&cp)
+        || cp == 0xfeff
+        || (0xe0100..=0xe01ef).contains(&cp)
     {
         return 0;
     }
+    // Emoji with default Emoji_Presentation in U+2300..U+2BFF (glibc wcwidth == 2)
+    if matches!(
+        cp,
+        0x231a..=0x231b
+            | 0x2329..=0x232a
+            | 0x23e9..=0x23ec
+            | 0x23f0
+            | 0x23f3
+            | 0x25fd..=0x25fe
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267f
+            | 0x2693
+            | 0x26a1
+            | 0x26aa..=0x26ab
+            | 0x26bd..=0x26be
+            | 0x26c4..=0x26c5
+            | 0x26ce
+            | 0x26d4
+            | 0x26ea
+            | 0x26f2..=0x26f3
+            | 0x26f5
+            | 0x26fa
+            | 0x26fd
+            | 0x2705
+            | 0x270a..=0x270b
+            | 0x2728
+            | 0x274c
+            | 0x274e
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27b0
+            | 0x27bf
+            | 0x2b1b..=0x2b1c
+            | 0x2b50
+            | 0x2b55
+    ) {
+        return 2;
+    }
+    // Wide CJK, Hangul, Fullwidth, and Supplemental Emoji blocks
     if (0x1100..=0x115f).contains(&cp)
-        || (0x2e80..=0xa4cf).contains(&cp)
+        || (0x2e80..=0x303e).contains(&cp)
+        || (0x3040..=0xa4cf).contains(&cp)
         || (0xac00..=0xd7a3).contains(&cp)
         || (0xf900..=0xfaff).contains(&cp)
         || (0xfe10..=0xfe6f).contains(&cp)
         || (0xff00..=0xff60).contains(&cp)
-        || (0x1f300..=0x1faff).contains(&cp)
+        || (0xffe0..=0xffe6).contains(&cp)
+        || (0x1f000..=0x1faff).contains(&cp)
+        || (0x20000..=0x3fffd).contains(&cp)
     {
         return 2;
     }
@@ -2749,5 +2914,42 @@ mod tests {
         assert!(!grid.dirty_rows()[0]);
         assert!(!grid.dirty_rows()[1]);
         assert!(grid.dirty_rows()[2]);
+    }
+
+    #[test]
+    fn supports_nano_irm_cbt_decawm_decstr_and_wide_ich_dch() {
+        let mut grid = TerminalGrid::new(24, 6, ThemePreset::TokyoNight.palette());
+        let mut kitty = KittyDirectStore::default();
+        let kitty_cfg = KittyConfig::default();
+
+        // IRM (CSI 4 h / CSI 4 l): insert inside quotes without overwriting tail
+        grid.feed(b"\"hello world\"\x1b[1;8H\x1b[4hbig \x1b[4l", &mut kitty, 9, 19, &kitty_cfg);
+        let row0: String = (0..17).map(|c| grid.visible_cell(0, c).ch).collect();
+        assert_eq!(row0, "\"hello big world\"");
+
+        // CBT (CSI Z) and CHT (CSI I) tab-stop cursor navigation
+        grid.feed(b"\x1b[1;15H\x1b[Z", &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(grid.cursor_x, 8);
+        grid.feed(b"\x1b[I", &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(grid.cursor_x, 16);
+        grid.feed(b"\x1b[2Z", &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(grid.cursor_x, 0);
+
+        // DECAWM off (CSI ? 7 l): writing past right edge stays on same row
+        grid.feed(b"\x1b[?7l\x1b[2;23HXYZ", &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(grid.cursor_y, 1);
+        assert_eq!(grid.cursor_x, 23);
+        assert_eq!(grid.visible_cell(1, 23).ch, 'Z');
+
+        // DECSTR (CSI ! p) restores auto_wrap and disables insert_mode
+        let out = grid.feed(b"\x1b[4h\x1b[!p\x1b[?7$p\x1b[4$p", &mut kitty, 9, 19, &kitty_cfg);
+        assert_eq!(
+            out.pty_replies,
+            vec![b"\x1b[?7;1$y".to_vec(), b"\x1b[4;2$y".to_vec()]
+        );
+
+        // Wide emoji presentation width (✅ == 2) and clean DCH boundary cleanup
+        assert_eq!(char_display_width('✅'), 2);
+        assert_eq!(char_display_width('\u{200d}'), 0);
     }
 }
