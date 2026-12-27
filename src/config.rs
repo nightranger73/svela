@@ -2,7 +2,7 @@ use anyhow::Result;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
@@ -497,6 +497,106 @@ impl Default for KeybindingsConfig {
 
 const DEFAULT_CONFIG_TOML: &str = include_str!("../config/svela.toml");
 
+pub const DEFAULT_WINDOW_WIDTH: f64 = 1080.0;
+pub const DEFAULT_WINDOW_HEIGHT: f64 = 680.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub width: f64,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            x: None,
+            y: None,
+        }
+    }
+}
+
+impl WindowState {
+    pub fn state_path() -> Option<PathBuf> {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("svela").join("window_state.toml"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join(".local")
+                        .join("share")
+                        .join("svela")
+                        .join("window_state.toml"),
+                );
+            }
+        }
+        ProjectDirs::from("io", "svela", "svela")
+            .map(|dirs| dirs.data_local_dir().join("window_state.toml"))
+    }
+
+    pub fn sanitized(self) -> Self {
+        let width = if self.width.is_finite() {
+            self.width.clamp(320.0, 7680.0)
+        } else {
+            DEFAULT_WINDOW_WIDTH
+        };
+        let height = if self.height.is_finite() {
+            self.height.clamp(200.0, 4320.0)
+        } else {
+            DEFAULT_WINDOW_HEIGHT
+        };
+        let (x, y) = match (self.x, self.y) {
+            (Some(px), Some(py)) => (Some(px.clamp(-16384, 16384)), Some(py.clamp(-16384, 16384))),
+            _ => (None, None),
+        };
+        Self { width, height, x, y }
+    }
+
+    pub fn load() -> Self {
+        Self::state_path()
+            .map(|p| Self::load_from(&p))
+            .unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        toml::from_str::<WindowState>(&raw)
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Some(path) = Self::state_path() {
+            let _ = self.save_to(&path);
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let clean = self.sanitized();
+        let encoded = toml::to_string_pretty(&clean).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, encoded)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
 impl SvelaConfig {
     pub fn config_path() -> Option<PathBuf> {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
@@ -586,5 +686,44 @@ size = 15.0
 
         assert!(parse_keybinding("none").is_none());
         assert!(parse_keybinding("").is_none());
+    }
+
+    #[test]
+    fn persists_and_clamps_window_state() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "svela_winstate_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let path = dir.join("window_state.toml");
+
+        let st = WindowState {
+            width: 1280.0,
+            height: 760.0,
+            x: Some(140),
+            y: Some(85),
+        };
+        st.save_to(&path).expect("save window state");
+        let loaded = WindowState::load_from(&path);
+        assert_eq!(loaded, st);
+
+        // Out-of-range values are clamped safely
+        let clamped = WindowState {
+            width: 10.0,
+            height: 99999.0,
+            x: Some(50000),
+            y: Some(-50000),
+        }
+        .sanitized();
+        assert_eq!(clamped.width, 320.0);
+        assert_eq!(clamped.height, 4320.0);
+        assert_eq!(clamped.x, Some(16384));
+        assert_eq!(clamped.y, Some(-16384));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
