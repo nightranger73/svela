@@ -300,9 +300,11 @@ impl Renderer {
             let bitmap = &cached.bitmap;
             let gx = cell_x as isize + metrics.xmin as isize;
             let gy = cell_y as isize + self.baseline as isize - metrics.height as isize - metrics.ymin as isize;
+            let row_y_min = cell_y as isize;
+            let row_y_max = (cell_y + self.cell_h).min(fb_h) as isize;
             for row in 0..metrics.height {
                 let dy = gy + row as isize;
-                if dy < 0 || dy >= fb_h as isize {
+                if dy < row_y_min || dy >= row_y_max {
                     continue;
                 }
                 let shear = if cached.faux_italic {
