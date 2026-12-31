@@ -12,6 +12,15 @@ pub(super) struct CachedGlyph {
     pub(super) bitmap: Vec<u8>,
     pub(super) faux_bold: bool,
     pub(super) faux_italic: bool,
+    pub(super) center_pua: bool,
+}
+
+#[inline]
+pub(super) fn is_nerd_font_pua(ch: char) -> bool {
+    let cp = ch as u32;
+    (0xe000..=0xf8ff).contains(&cp)
+        || (0xf0000..=0xffffd).contains(&cp)
+        || (0x100000..=0x10fffd).contains(&cp)
 }
 
 #[derive(Copy, Clone)]
@@ -66,6 +75,7 @@ impl Renderer {
                             bitmap,
                             faux_bold: false,
                             faux_italic: false,
+                            center_pua: false,
                         },
                     );
                 }
@@ -81,6 +91,7 @@ impl Renderer {
                             bitmap,
                             faux_bold: style.bold,
                             faux_italic: false,
+                            center_pua: false,
                         },
                     );
                 }
@@ -209,6 +220,22 @@ impl Renderer {
         bold: bool,
         italic: bool,
     ) {
+        self.draw_cell_char_ex(fb_w, fb_h, cell_x, cell_y, ch, color, bold, italic, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_cell_char_ex(
+        &mut self,
+        fb_w: usize,
+        fb_h: usize,
+        cell_x: usize,
+        cell_y: usize,
+        ch: char,
+        color: [u8; 3],
+        bold: bool,
+        italic: bool,
+        allow_double_width: bool,
+    ) {
         if draw_geometric_glyph(
             &mut self.fb_pixels,
             fb_w,
@@ -223,42 +250,48 @@ impl Renderer {
             return;
         }
 
-        let style_tag: u8 = 4 | (u8::from(bold) << 1) | u8::from(italic);
+        let is_pua = is_nerd_font_pua(ch);
+        let style_tag: u8 =
+            4 | (u8::from(bold) << 1) | u8::from(italic) | (u8::from(allow_double_width) << 3);
         let key = (ch, (self.font_px * 10.0).round() as u32, style_tag);
         if !self.glyph_cache.contains_key(&key) {
             if self.glyph_cache.len() >= MAX_GLYPH_CACHE_ENTRIES {
                 self.glyph_cache.clear();
             }
             // Prefer real Bold / Italic / Bold-Italic primary font faces when available
-            let styled_hit = match (bold, italic) {
-                (true, true) => self
-                    .bold_italic_font
-                    .as_ref()
-                    .filter(|f| f.lookup_glyph_index(ch) != 0)
-                    .map(|f| (f, false, false))
-                    .or_else(|| {
-                        self.bold_font
-                            .as_ref()
-                            .filter(|f| f.lookup_glyph_index(ch) != 0)
-                            .map(|f| (f, false, true))
-                    })
-                    .or_else(|| {
-                        self.italic_font
-                            .as_ref()
-                            .filter(|f| f.lookup_glyph_index(ch) != 0)
-                            .map(|f| (f, true, false))
-                    }),
-                (true, false) => self
-                    .bold_font
-                    .as_ref()
-                    .filter(|f| f.lookup_glyph_index(ch) != 0)
-                    .map(|f| (f, false, false)),
-                (false, true) => self
-                    .italic_font
-                    .as_ref()
-                    .filter(|f| f.lookup_glyph_index(ch) != 0)
-                    .map(|f| (f, false, false)),
-                (false, false) => None,
+            let styled_hit = if is_pua {
+                None
+            } else {
+                match (bold, italic) {
+                    (true, true) => self
+                        .bold_italic_font
+                        .as_ref()
+                        .filter(|f| f.lookup_glyph_index(ch) != 0)
+                        .map(|f| (f, false, false))
+                        .or_else(|| {
+                            self.bold_font
+                                .as_ref()
+                                .filter(|f| f.lookup_glyph_index(ch) != 0)
+                                .map(|f| (f, false, true))
+                        })
+                        .or_else(|| {
+                            self.italic_font
+                                .as_ref()
+                                .filter(|f| f.lookup_glyph_index(ch) != 0)
+                                .map(|f| (f, true, false))
+                        }),
+                    (true, false) => self
+                        .bold_font
+                        .as_ref()
+                        .filter(|f| f.lookup_glyph_index(ch) != 0)
+                        .map(|f| (f, false, false)),
+                    (false, true) => self
+                        .italic_font
+                        .as_ref()
+                        .filter(|f| f.lookup_glyph_index(ch) != 0)
+                        .map(|f| (f, false, false)),
+                    (false, false) => None,
+                }
             };
 
             if let Some((font, faux_bold, faux_italic)) = styled_hit {
@@ -270,16 +303,42 @@ impl Renderer {
                         bitmap,
                         faux_bold,
                         faux_italic,
+                        center_pua: false,
                     },
                 );
             } else if let Some(font_idx) = self.resolve_font_for_char(ch) {
                 let font = &self.fonts[font_idx];
                 let mut px = self.font_px;
-                if font_idx > 0 {
+                if is_pua {
                     let m = font.metrics(ch, px);
-                    if m.advance_width > (self.cell_w as f32) * 1.45 {
-                        let scale = ((self.cell_w as f32) * 1.15 / m.advance_width).clamp(0.55, 1.0);
-                        px *= scale;
+                    let max_w = if allow_double_width {
+                        (self.cell_w as f32) * 1.75
+                    } else {
+                        (self.cell_w as f32) * 0.96
+                    };
+                    let max_h = (self.cell_h as f32) * 0.84;
+                    let gw = (m.width as f32).max(m.advance_width);
+                    let gh = m.height as f32;
+                    let mut scale = 1.0_f32;
+                    if gw > max_w && gw > 1.0 {
+                        scale = scale.min(max_w / gw);
+                    }
+                    if gh > max_h && gh > 1.0 {
+                        scale = scale.min(max_h / gh);
+                    }
+                    if scale < 1.0 {
+                        px *= scale.clamp(0.35, 1.0);
+                    }
+                } else if font_idx > 0 {
+                    let m = font.metrics(ch, px);
+                    let max_w = if allow_double_width {
+                        (self.cell_w as f32) * 1.95
+                    } else {
+                        (self.cell_w as f32) * 1.08
+                    };
+                    let gw = (m.width as f32).max(m.advance_width);
+                    if gw > max_w && gw > 1.0 {
+                        px *= (max_w / gw).clamp(0.45, 1.0);
                     }
                 }
                 let (metrics, bitmap) = font.rasterize(ch, px);
@@ -288,8 +347,9 @@ impl Renderer {
                     CachedGlyph {
                         metrics,
                         bitmap,
-                        faux_bold: bold,
-                        faux_italic: italic,
+                        faux_bold: bold && !is_pua,
+                        faux_italic: italic && !is_pua,
+                        center_pua: is_pua,
                     },
                 );
             }
@@ -298,8 +358,21 @@ impl Renderer {
         if let Some(cached) = self.glyph_cache.get(&key) {
             let metrics = &cached.metrics;
             let bitmap = &cached.bitmap;
-            let gx = cell_x as isize + metrics.xmin as isize;
-            let gy = cell_y as isize + self.baseline as isize - metrics.height as isize - metrics.ymin as isize;
+            let (gx, gy) = if cached.center_pua {
+                let slot_w = if allow_double_width && metrics.width > self.cell_w {
+                    self.cell_w * 2
+                } else {
+                    self.cell_w
+                };
+                let x = cell_x as isize + ((slot_w as isize - metrics.width as isize) / 2);
+                let y = cell_y as isize + ((self.cell_h as isize - metrics.height as isize) / 2);
+                (x, y)
+            } else {
+                (
+                    cell_x as isize + metrics.xmin as isize,
+                    cell_y as isize + self.baseline as isize - metrics.height as isize - metrics.ymin as isize,
+                )
+            };
             let row_y_min = cell_y as isize;
             let row_y_max = (cell_y + self.cell_h).min(fb_h) as isize;
             for row in 0..metrics.height {
