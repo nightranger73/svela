@@ -235,15 +235,8 @@ impl Renderer {
         let (fonts, loaded_font_paths, primary_path) = load_system_fonts(&cfg.font.family);
         let (bold_font, italic_font, bold_italic_font) =
             load_styled_primary_fonts(&cfg.font.family, primary_path.as_deref());
-        let (cell_w, cell_h, baseline) = if let Some(f) = fonts.first() {
-            let (m, _) = f.rasterize('0', font_px);
-            let cw = (m.advance_width.round() as usize).max(6);
-            let ch = ((font_px * cfg.font.line_height.clamp(1.1, 2.2)).round() as usize).max(12);
-            let base = (font_px * 0.90).round() as usize;
-            (cw, ch, base.min(ch.saturating_sub(2)))
-        } else {
-            (8, 16, 12)
-        };
+        let (cell_w, cell_h, baseline) =
+            compute_cell_metrics(fonts.first(), font_px, cfg.font.line_height);
 
         Ok(Self {
             surface,
@@ -291,15 +284,8 @@ impl Renderer {
 
     pub fn set_font_size(&mut self, pt: f32, line_height: f32) {
         let font_px = pt.clamp(8.0, 36.0) * self.scale_factor * 1.15;
-        let (cell_w, cell_h, baseline) = if let Some(f) = self.fonts.first() {
-            let (m, _) = f.rasterize('0', font_px);
-            let cw = (m.advance_width.round() as usize).max(6);
-            let ch = ((font_px * line_height.clamp(1.1, 2.2)).round() as usize).max(12);
-            let base = (font_px * 0.90).round() as usize;
-            (cw, ch, base.min(ch.saturating_sub(2)))
-        } else {
-            (8, 16, 12)
-        };
+        let (cell_w, cell_h, baseline) =
+            compute_cell_metrics(self.fonts.first(), font_px, line_height);
         self.font_px = font_px;
         self.cell_w = cell_w;
         self.cell_h = cell_h;
@@ -563,15 +549,14 @@ impl Renderer {
             }
             (first, &s.matches[first..end])
         });
+        // Pass 1: paint all cell backgrounds, search highlights, and selection highlights first
+        // so wide glyphs & Nerd Font icons spanning into adjacent space cells are never clipped.
         for c in 0..term.cols {
             let px = pad + c * self.cell_w;
             if px >= w {
                 break;
             }
             let cell = term.visible_cell(r, c);
-            if cell.continuation {
-                continue;
-            }
             if let Some(bg) = term.cell_bg(&cell) {
                 fill_rect(&mut self.fb_pixels, w, h, px, py, self.cell_w, self.cell_h, bg, 255);
             }
@@ -601,6 +586,18 @@ impl Renderer {
                     );
                 }
             }
+        }
+
+        // Pass 2: paint foreground glyphs, underlines, hyperlinks, and strikethroughs
+        for c in 0..term.cols {
+            let px = pad + c * self.cell_w;
+            if px >= w {
+                break;
+            }
+            let cell = term.visible_cell(r, c);
+            if cell.continuation {
+                continue;
+            }
             let base_fg = term.cell_fg(&cell);
             let fg = if cell.dim {
                 [
@@ -612,7 +609,23 @@ impl Renderer {
                 base_fg
             };
             if cell.ch != ' ' && cell.ch != '\0' {
-                self.draw_cell_char(w, h, px, py, cell.ch, fg, cell.bold, cell.italic);
+                let next_cell = (c + 1 < term.cols).then(|| term.visible_cell(r, c + 1));
+                let is_wide_pair = next_cell.is_some_and(|n| n.continuation);
+                let next_is_space =
+                    next_cell.is_some_and(|n| !n.continuation && (n.ch == ' ' || n.ch == '\0'));
+                let allow_double =
+                    is_wide_pair || (font::is_nerd_font_pua(cell.ch) && next_is_space);
+                self.draw_cell_char_ex(
+                    w,
+                    h,
+                    px,
+                    py,
+                    cell.ch,
+                    fg,
+                    cell.bold,
+                    cell.italic,
+                    allow_double,
+                );
             }
             if cell.underline != UnderlineStyle::None {
                 let u_color = term.cell_underline_color(&cell).unwrap_or(fg);
@@ -1201,6 +1214,31 @@ impl Renderer {
             }
         }
     }
+}
+
+fn compute_cell_metrics(
+    font: Option<&Font>,
+    font_px: f32,
+    line_height: f32,
+) -> (usize, usize, usize) {
+    let Some(f) = font else {
+        return (8, 16, 12);
+    };
+    let m = f.metrics('0', font_px);
+    let cw = (m.advance_width.round() as usize).max(6);
+    let ch = ((font_px * line_height.clamp(1.1, 2.2)).round() as usize).max(12);
+    let base = if let Some(lm) = f.horizontal_line_metrics(font_px) {
+        let ascent = lm.ascent.max(font_px * 0.65);
+        let descent = (-lm.descent).max(0.0);
+        let natural_h = ascent + descent;
+        let top_pad = ((ch as f32) - natural_h).max(0.0) * 0.5;
+        (ascent + top_pad).round() as usize
+    } else {
+        let cap_h = (m.height as f32).max(font_px * 0.72);
+        let top_pad = ((ch as f32) - cap_h).max(0.0) * 0.5;
+        (top_pad + cap_h).round() as usize
+    };
+    (cw, ch, base.clamp(1, ch.saturating_sub(2).max(1)))
 }
 
 fn compute_dirty_rows(
