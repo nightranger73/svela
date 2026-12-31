@@ -282,9 +282,9 @@ pub(super) fn draw_underline(
     }
 }
 
-/// Renders Unicode block elements (U+2580..=U+259F), sextants (U+1FB00..=U+1FB3B),
-/// braille (U+2800..=U+28FF), and box-drawing (U+2500..=U+257F) pixel-aligned
-/// to each cell (cell_w x cell_h) to eliminate jagged seams in chafa/TUI apps.
+/// Renders Unicode Powerline separators (U+E0B0..=U+E0BF), block elements (U+2580..=U+259F),
+/// sextants (U+1FB00..=U+1FB3B), braille (U+2800..=U+28FF), and box-drawing (U+2500..=U+257F)
+/// pixel-aligned to each cell (cell_w x cell_h) to eliminate seams and height mismatches.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_geometric_glyph(
     fb: &mut [u8],
@@ -298,6 +298,11 @@ pub(super) fn draw_geometric_glyph(
     color: [u8; 3],
 ) -> bool {
     let cp = ch as u32;
+
+    // 0. Powerline separators & rounded pill caps (U+E0B0..=U+E0BF)
+    if (0xe0b0..=0xe0bf).contains(&cp) {
+        return draw_powerline_glyph(fb, fb_w, fb_h, cx, cy, cw, ch_h, cp, color);
+    }
 
     // 1. Block Elements (U+2580..=U+259F)
     if (0x2580..=0x259f).contains(&cp) {
@@ -507,4 +512,195 @@ pub(super) fn draw_fallback_glyph(
         return;
     }
     fill_rect(fb, fb_w, fb_h, x, y, 5, 8, color, 200);
+}
+
+/// Anti-aliased procedural rendering of Powerline glyphs (U+E0B0..=U+E0BF) at exact (cw x ch_h).
+/// Ensures rounded pill caps (U+E0B4 / U+E0B6), triangles (U+E0B0 / U+E0B2), and wedges match
+/// the exact cell height at any `line_height` with zero vertical step or horizontal seam.
+#[allow(clippy::too_many_arguments)]
+fn draw_powerline_glyph(
+    fb: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    cx: usize,
+    cy: usize,
+    cw: usize,
+    ch_h: usize,
+    cp: u32,
+    color: [u8; 3],
+) -> bool {
+    if cw == 0 || ch_h == 0 {
+        return true;
+    }
+    let fw = cw as f32;
+    let fh = ch_h as f32;
+    let half_h = fh * 0.5;
+    let stroke = (fw * 0.14).clamp(1.2, 2.5);
+    let x_limit = cw.min(fb_w.saturating_sub(cx));
+    let y_limit = ch_h.min(fb_h.saturating_sub(cy));
+
+    match cp {
+        // U+E0B0  right-pointing solid triangle, U+E0B2  left-pointing solid triangle
+        0xe0b0 | 0xe0b2 => {
+            let right = cp == 0xe0b0;
+            let inv_norm = 1.0 / (1.0 + (fw / half_h).powi(2)).sqrt();
+            for ly in 0..y_limit {
+                let py = ly as f32 + 0.5;
+                let t = 1.0 - ((py - half_h).abs() / half_h);
+                let edge_x = if right { fw * t } else { fw * (1.0 - t) };
+                for lx in 0..x_limit {
+                    let px = lx as f32 + 0.5;
+                    let signed = if right { edge_x - px } else { px - edge_x } * inv_norm;
+                    let cov = (signed + 0.5).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel(fb, fb_w, cx + lx, cy + ly, color, (cov * 255.0).round() as u8);
+                    }
+                }
+            }
+            true
+        }
+        // U+E0B1  right-pointing thin chevron, U+E0B3  left-pointing thin chevron
+        0xe0b1 | 0xe0b3 => {
+            let right = cp == 0xe0b1;
+            let inv_norm = 1.0 / (1.0 + (fw / half_h).powi(2)).sqrt();
+            let half_stroke = stroke * 0.5;
+            for ly in 0..y_limit {
+                let py = ly as f32 + 0.5;
+                let t = 1.0 - ((py - half_h).abs() / half_h);
+                let edge_x = if right { fw * t } else { fw * (1.0 - t) };
+                for lx in 0..x_limit {
+                    let px = lx as f32 + 0.5;
+                    let dist = (px - edge_x).abs() * inv_norm;
+                    let cov = (half_stroke + 0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel(fb, fb_w, cx + lx, cy + ly, color, (cov * 255.0).round() as u8);
+                    }
+                }
+            }
+            true
+        }
+        // U+E0B4  right half-circle solid cap, U+E0B6  left half-circle solid cap
+        0xe0b4 | 0xe0b6 => {
+            let right_cap = cp == 0xe0b4;
+            let ry = half_h;
+            let rx = fw.min(ry).max(1.0);
+            let center_x = if right_cap { 0.0 } else { fw };
+            let center_y = ry;
+            for ly in 0..y_limit {
+                let dy = (ly as f32 + 0.5) - center_y;
+                let ny = dy / ry;
+                for lx in 0..x_limit {
+                    let dx = (lx as f32 + 0.5) - center_x;
+                    let nx = dx / rx;
+                    let r_norm = (nx * nx + ny * ny).sqrt();
+                    let grad = ((nx / rx).powi(2) + (ny / ry).powi(2)).sqrt().max(1e-5);
+                    let dist_px = (r_norm - 1.0) / grad;
+                    let cov = (0.5 - dist_px).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel(fb, fb_w, cx + lx, cy + ly, color, (cov * 255.0).round() as u8);
+                    }
+                }
+            }
+            true
+        }
+        // U+E0B5  right half-circle thin arc, U+E0B7  left half-circle thin arc
+        0xe0b5 | 0xe0b7 => {
+            let right_cap = cp == 0xe0b5;
+            let ry = (half_h - stroke * 0.5).max(1.0);
+            let rx = (fw - stroke * 0.5).min(ry).max(1.0);
+            let center_x = if right_cap { 0.0 } else { fw };
+            let center_y = half_h;
+            let half_stroke = stroke * 0.5;
+            for ly in 0..y_limit {
+                let dy = (ly as f32 + 0.5) - center_y;
+                let ny = dy / ry;
+                for lx in 0..x_limit {
+                    let dx = (lx as f32 + 0.5) - center_x;
+                    let nx = dx / rx;
+                    let r_norm = (nx * nx + ny * ny).sqrt();
+                    let grad = ((nx / rx).powi(2) + (ny / ry).powi(2)).sqrt().max(1e-5);
+                    let dist_px = ((r_norm - 1.0) / grad).abs();
+                    let cov = (half_stroke + 0.5 - dist_px).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel(fb, fb_w, cx + lx, cy + ly, color, (cov * 255.0).round() as u8);
+                    }
+                }
+            }
+            true
+        }
+        // Solid diagonal triangles:  (E0B8 lower-left),  (E0BA lower-right),  (E0BC upper-left),  (E0BE upper-right)
+        0xe0b8 | 0xe0ba | 0xe0bc | 0xe0be => {
+            let inv_norm = 1.0 / (1.0 + (fw / fh).powi(2)).sqrt();
+            for ly in 0..y_limit {
+                let py = ly as f32 + 0.5;
+                let t = py / fh;
+                for lx in 0..x_limit {
+                    let px = lx as f32 + 0.5;
+                    let signed = match cp {
+                        0xe0b8 => (fw * t - px) * inv_norm,
+                        0xe0ba => (px - fw * (1.0 - t)) * inv_norm,
+                        0xe0bc => (fw * (1.0 - t) - px) * inv_norm,
+                        _ => (px - fw * t) * inv_norm,
+                    };
+                    let cov = (signed + 0.5).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel(fb, fb_w, cx + lx, cy + ly, color, (cov * 255.0).round() as u8);
+                    }
+                }
+            }
+            true
+        }
+        // Thin diagonal lines:  /  (backslash),  /  (slash)
+        0xe0b9 | 0xe0bb | 0xe0bd | 0xe0bf => {
+            let backslash = matches!(cp, 0xe0b9 | 0xe0bf);
+            let inv_norm = 1.0 / (1.0 + (fw / fh).powi(2)).sqrt();
+            let half_stroke = stroke * 0.5;
+            for ly in 0..y_limit {
+                let py = ly as f32 + 0.5;
+                let t = py / fh;
+                let edge_x = if backslash { fw * t } else { fw * (1.0 - t) };
+                for lx in 0..x_limit {
+                    let px = lx as f32 + 0.5;
+                    let dist = (px - edge_x).abs() * inv_norm;
+                    let cov = (half_stroke + 0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel(fb, fb_w, cx + lx, cy + ly, color, (cov * 255.0).round() as u8);
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod geom_tests {
+    use super::*;
+
+    #[test]
+    fn powerline_pill_caps_span_full_cell_height_seamlessly() {
+        let cw = 12usize;
+        let ch = 28usize;
+        let mut fb = vec![0u8; cw * ch * 4];
+
+        // Left cap U+E0B6  must be opaque along right edge across full cell height
+        assert!(draw_geometric_glyph(&mut fb, cw, ch, 0, 0, cw, ch, '\u{e0b6}', [140, 180, 160]));
+        let top_right_a = fb[(cw + (cw - 1)) * 4 + 3];
+        let mid_right_a = fb[((ch / 2) * cw + (cw - 1)) * 4 + 3];
+        let bot_right_a = fb[((ch - 2) * cw + (cw - 1)) * 4 + 3];
+        let top_left_a = fb[3];
+        assert!(top_right_a > 120);
+        assert_eq!(mid_right_a, 255);
+        assert!(bot_right_a > 120);
+        assert_eq!(top_left_a, 0);
+
+        // Right cap U+E0B4  must be opaque along left edge across full cell height
+        fb.fill(0);
+        assert!(draw_geometric_glyph(&mut fb, cw, ch, 0, 0, cw, ch, '\u{e0b4}', [140, 180, 160]));
+        let mid_left_a = fb[((ch / 2) * cw) * 4 + 3];
+        let top_right_a = fb[(cw - 1) * 4 + 3];
+        assert_eq!(mid_left_a, 255);
+        assert_eq!(top_right_a, 0);
+    }
 }
